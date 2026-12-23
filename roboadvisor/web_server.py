@@ -95,7 +95,7 @@ def require_account() -> Account:
 def api_auth_status(request: Request):
     """Check whether the browser session is authenticated."""
     authenticated = bool(request.session.get("authenticated"))
-    account_selected = bool(request.session.get("account_selected"))
+    account_selected = bool(request.session.get("account_selected")) and state["account"] is not None
     return {"authenticated": authenticated, "account_selected": account_selected}
 
 
@@ -106,7 +106,7 @@ def api_login(req: LoginRequest, request: Request):
         return {
             "ok": True,
             "already_logged_in": True,
-            "account_selected": bool(request.session.get("account_selected")),
+            "account_selected": api_auth_status(request)["account_selected"],
         }
 
     success = login_to_ibkr(req.username, req.password)

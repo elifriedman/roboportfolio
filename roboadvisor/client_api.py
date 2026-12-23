@@ -101,6 +101,7 @@ class Stock:
         # TODO fix
         conid2stock = {stock.conid: stock for stock in stocks}
         conid_str = ",".join([str(stock.conid) for stock in stocks])
+        cls.session.get("/iserver/accounts")
         response = None
         for i in range(max_tries):
             responses = cls.session.get(
