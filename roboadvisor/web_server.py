@@ -1,4 +1,6 @@
 import asyncio
+from collections import defaultdict
+from uuid import uuid4
 import csv
 import math
 import os
@@ -26,6 +28,7 @@ from roboadvisor.client_api import (
 )
 from roboadvisor.ibkr_session import IBKRSession, RequestException
 from roboadvisor.initial_login import login_to_ibkr
+from roboadvisor.order_activity import OrderActivity
 
 SESSION_SECRET = os.getenv("SESSION_SECRET")
 if not SESSION_SECRET:
@@ -48,6 +51,7 @@ app.add_middleware(
 
 # Single-user global state
 _session = IBKRSession()
+_activity = defaultdict(OrderActivity)
 _account_lock = asyncio.Lock()
 state: dict = {
     "account": None,
@@ -76,6 +80,7 @@ class LoginRequest(BaseModel):
 
 
 class OrderRequest(BaseModel):
+    plan_id: str | None = None
     live: bool = False
     symbol: Optional[str] = None
 
@@ -274,10 +279,17 @@ def other_stock_positions(holdings: list[dict], portfolio: Portfolio) -> list[di
     return list(positions_by_conid.values())
 
 
+def purchase_budget(account):
+    tradable = account.usd_tradable_cash
+    return account.usd_cash if tradable is None else min(account.usd_cash, tradable)
+
+
 @app.get("/api/portfolio")
 def api_portfolio(account: Account = Depends(require_account), include_other_stocks: bool = False):
     account.update_cash_balances()
 
+    activity = _activity[account.account_id].refresh(account)
+    budget = 0 if activity["blocked"] else purchase_budget(account)
     portfolio = Portfolio(account_id=account.account_id, session=account.session)
     path = account_allocation_path(account)
     has_allocation = any(row.allocation > 0 for row in read_allocation(path))
@@ -287,7 +299,7 @@ def api_portfolio(account: Account = Depends(require_account), include_other_sto
         investments = PlanReader.update_portfolio(str(path), portfolio, holdings)
         strategy = InvestmentPlanStrategy(
             account_id=account.account_id, investments=investments
-        ).run(portfolio=portfolio, cash_available=account.usd_cash)
+        ).run(portfolio=portfolio, cash_available=budget)
 
     positions = []
     for pos in portfolio.positions:
@@ -315,9 +327,14 @@ def api_portfolio(account: Account = Depends(require_account), include_other_sto
     for row in positions:
         row["current_pct"] = row["current_value"] / grand_total if grand_total > 0 else 0
         row["planned_pct"] = row["planned_value"] / grand_total if grand_total > 0 else 0
-    state["investments"] = strategy
+    state["investments"] = strategy if not activity["blocked"] else None
+    state["plan_id"] = uuid4().hex
+    state["plan_cash"] = budget
 
     return {
+        "budget": max(0, budget),
+        "activity": activity,
+        "plan_id": state["plan_id"],
         "total_invested": total_invested,
         "total_with_cash": grand_total,
         "target_total": target_total,
@@ -328,39 +345,36 @@ def api_portfolio(account: Account = Depends(require_account), include_other_sto
 
 # ── Orders route ──────────────────────────────────────────────────────────────
 
+@app.get("/api/orders")
+def api_order_status(account: Account = Depends(require_account)):
+    return _activity[account.account_id].refresh(account)
+
+
 @app.post("/api/orders")
 def api_orders(req: OrderRequest, account: Account = Depends(require_account)):
     strategy = state["investments"]
-    if strategy is None:
-        raise HTTPException(
-            status_code=400, detail="Portfolio not loaded — call /api/portfolio first"
-        )
+    if strategy is None or (req.live and req.plan_id != state.get("plan_id")):
+        raise HTTPException(409, "Plan expired. Refresh the portfolio before buying.")
+    items = [i for i in strategy.investments if i.shares_to_purchase > 0
+             and (req.symbol is None or i.stock.symbol == req.symbol)]
+    if not items:
+        raise HTTPException(400, "No shares to purchase.")
+    if req.live:
+        state["investments"] = None
+        account.update_cash_balances()
+        activity = _activity[account.account_id]
+        reason = activity.refresh(account)["blocked"]
+        if reason or purchase_budget(account) != state["plan_cash"]:
+            raise HTTPException(409, reason or "Cash changed. Review the refreshed plan.")
+        return {"results": activity.submit(account, items)}
 
-    order = Order(account_id=account.account_id)
-
-    if req.symbol:
-        try:
-            investment = next(
-                i for i in strategy.investments if i.stock.symbol == req.symbol
-            )
-        except StopIteration:
-            raise HTTPException(status_code=404, detail=f"Symbol {req.symbol} not in plan")
-        if investment.shares_to_purchase <= 0:
-            raise HTTPException(
-                status_code=400, detail=f"No shares to purchase for {req.symbol}"
-            )
-        order_dict = order.make_order("BUY", investment.stock, investment.shares_to_purchase)
-        try:
-            result = order.order(order_dict, live=req.live)
-        except OrderException as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
-        return {"ok": True, "results": [result]}
-    else:
-        try:
-            results = strategy.execute_orders(live=req.live)
-        except OrderException as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
-        return {"ok": True, "results": results}
+    order = Order(account.account_id)
+    order.session = account.session
+    try:
+        return {"results": [order.order(order.make_order("BUY", i.stock, i.shares_to_purchase),
+                                        live=False) for i in items]}
+    except OrderException as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 # ── Static files ──────────────────────────────────────────────────────────────

@@ -359,6 +359,8 @@ class Account:
 
     def update_cash_balances(self):
         ledger = self.session.get(f"/portfolio/{self.account_id}/ledger")
+        self.ils_cash = self.usd_cash = 0
+        self.usd_tradable_cash = None
         for currency, data in ledger.items():
             if currency == "ILS":
                 self.ils_cash = data["cashbalance"]

@@ -133,6 +133,14 @@
     tr:hover td { background: #f8f9fb; }
     .num { text-align: right; }
 
+    #order-panel { margin-bottom: 1.25rem; }
+    #order-panel h3 { font-size: 1rem; }
+    #order-note { font-size: .88rem; margin: .5rem 0; color: #596579; }
+    #order-note.waiting, .waiting td:nth-child(2) { color: #925000; font-weight: 600; }
+    .failed td, #order-note.failed { color: #b42318; }
+    #order-rows td { white-space: nowrap; }
+    #order-rows td:last-child { white-space: normal; overflow-wrap: anywhere; }
+
     /* ── Trade controls ─────────────────────────────────── */
     .trade-bar { display: flex; gap: 0.75rem; align-items: center; margin-top: 1rem; flex-wrap: wrap; }
     .checkbox-label { display: flex; align-items: center; gap: 0.4rem; font-size: 0.88rem; cursor: pointer; }
@@ -254,6 +262,16 @@
         </div>
       </div>
 
+      <section id="order-panel" hidden>
+        <h3>Order activity</h3>
+        <p id="order-note" role="status"></p>
+        <div class="table-wrap">
+          <table id="order-table">
+            <thead><tr><th>Order</th><th>Status</th><th>Filled / Total</th><th>Remaining</th><th>Avg. fill</th><th>IBKR ID</th><th>Details</th></tr></thead>
+            <tbody id="order-rows"></tbody>
+          </table>
+        </div>
+      </section>
       <div id="portfolio-summary" style="font-size:0.88rem;color:#666;margin-bottom:1rem;"></div>
 
       <div class="charts-row" id="charts-row" hidden>
@@ -591,6 +609,8 @@ async function selectAccount(accountId) {
 }
 
 async function showAccountDashboard(accountId) {
+  $('order-panel').hidden = true;
+  watchingOrders = false;
   activeAccountId = accountId;
   accountSelect.value = accountId;
   $('step-accounts').hidden = true;
@@ -662,7 +682,7 @@ async function checkAllocation() {
   $('alloc-empty-msg').hidden = !isEmpty;
   renderAllocEditor(rows.length ? rows : [{ stock: '', allocation: 0 }]);
   setAllocCollapsed(!isEmpty);
-  if (!isEmpty || otherStocksMode !== 'hidden') await loadPortfolio();
+  await loadPortfolio();
 }
 
 function renderAllocEditor(rows) {
@@ -746,12 +766,16 @@ async function loadPortfolio() {
   try {
     const path = includeOthers ? '/api/portfolio?include_other_stocks=true' : '/api/portfolio';
     const data = await apiFetch('GET', path);
+    renderOrders(data.activity);
+    $('cash-usd').textContent = fmt(data.usd_cash);
     renderPortfolio(data);
     portfolioData = data;
     setStatus('portfolio-status', '');
     return true;
   } catch (e) {
-    setStatus('portfolio-status', e.message, true);
+    clearPortfolio();
+    setStatus('portfolio-status', 'Portfolio unavailable. ' + e.message, true);
+    await refreshOrders();
     return false;
   } finally {
     btn.disabled = false;
@@ -781,7 +805,7 @@ function renderPortfolio(data) {
   const positions = otherStocksMode === 'grouped' ? groupOtherStocks(data.positions, total_with_cash) : data.positions;
 
   $('portfolio-summary').textContent =
-    `Invested: ${fmt(total_invested)}  ·  Cash: ${fmt(usd_cash)}  ·  Total: ${fmt(total_with_cash)}`;
+    `Invested: ${fmt(total_invested)}  ·  USD ledger: ${fmt(usd_cash)}  ·  Total: ${fmt(total_with_cash)}  ·  Buy budget: ${fmt(data.budget)}`;
 
   // Charts
   const hasTargets = positions.some(position => position.ideal_pct > 0);
@@ -815,7 +839,7 @@ function renderPortfolio(data) {
     `;
     tr.querySelector('strong').textContent = p.symbol;
     const buy = tr.querySelector('.btn-buy-one');
-    if (buy) buy.addEventListener('click', () => executeBuy(p.symbol, buy));
+    if (buy) buy.addEventListener('click', () => executeBuy(p.symbol));
     tbody.appendChild(tr);
   });
   $('portfolio-table').hidden = positions.length === 0;
@@ -826,32 +850,81 @@ function renderPortfolio(data) {
 // ── Orders ─────────────────────────────────────────────────────────────────
 function isSimulated() { return $('chk-simulate').checked; }
 
-$('btn-buy-all').addEventListener('click', async () => {
-  const btn = $('btn-buy-all');
-  btn.disabled = true;
-  const live = !isSimulated();
-  setStatus('portfolio-status', live ? 'Placing orders…' : 'Simulating orders…');
-  try {
-    const res = await apiFetch('POST', '/api/orders', { live });
-    const n = (res.results || []).length;
-    setStatus('portfolio-status', `${live ? 'Placed' : 'Simulated'} ${n} order${n !== 1 ? 's' : ''}.`);
-  } catch (e) {
-    setStatus('portfolio-status', e.message, true);
-  } finally {
-    btn.disabled = false;
-  }
-});
+let watchingOrders = false;
+let submitting = false;
 
-async function executeBuy(symbol, btn) {
-  btn.disabled = true;
-  const live = !isSimulated();
-  setStatus('portfolio-status', `${live ? 'Buying' : 'Simulating'} ${symbol}…`);
+function renderOrders({ orders, blocked, error }) {
+  watchingOrders = Boolean(blocked);
+  $('order-panel').hidden = !orders.length && !blocked;
+  $('order-table').hidden = !orders.length;
+  const note = $('order-note');
+  note.className = error ? 'failed' : blocked ? 'waiting' : '';
+  note.textContent = blocked
+    ? 'Buying paused. ' + blocked + ' Checking every 10 seconds.'
+    : 'No pending orders · Checked ' + new Date().toLocaleTimeString();
+  const body = $('order-rows');
+  body.replaceChildren();
+  for (const row of orders) {
+    const tr = body.insertRow();
+    const partial = Number(row.filled) > 0 && Number(row.remaining) > 0;
+    tr.className = /failed|rejected|inactive|unknown|skipped/i.test(row.status) ? 'failed'
+      : /^(filled|cancelled|canceled|expired)$/i.test(row.status) ? '' : 'waiting';
+    const cells = [[row.side, row.symbol].filter(Boolean).join(' '),
+      partial ? 'Partially filled · ' + row.status : row.status,
+      (row.filled ?? '—') + ' / ' + (row.quantity ?? '—'), row.remaining,
+      row.price, row.id, row.message];
+    for (const value of cells) tr.insertCell().textContent = value ?? '—';
+  }
+}
+
+async function refreshOrders() {
   try {
-    const res = await apiFetch('POST', '/api/orders', { live, symbol });
-    setStatus('portfolio-status', `${live ? 'Order placed' : 'Simulated'} for ${symbol}.`);
+    const activity = await apiFetch('GET', '/api/orders');
+    renderOrders(activity);
+    return activity;
   } catch (e) {
-    setStatus('portfolio-status', e.message, true);
-    btn.disabled = false;
+    watchingOrders = true;
+    $('order-panel').hidden = false;
+    $('order-note').className = 'failed';
+    $('order-note').textContent = 'Order status unavailable. Check IBKR. ' + e.message;
+  }
+}
+
+setInterval(async () => {
+  if (!watchingOrders || document.hidden || accountRequests || submitting || switchingAccount) return;
+  const activity = await refreshOrders();
+  if (activity && (!activity.blocked || activity.awaiting_cash)) await loadPortfolio();
+}, 10000);
+
+$('btn-buy-all').addEventListener('click', () => executeBuy());
+
+async function executeBuy(symbol) {
+  if (submitting || !portfolioData) return;
+  submitting = true;
+  const live = !isSimulated();
+  const plan_id = portfolioData.plan_id;
+  const controls = document.querySelectorAll('.btn-buy-one, #btn-buy-all, #chk-simulate, #btn-refresh');
+  controls.forEach(button => button.disabled = true);
+  setStatus('portfolio-status', live ? 'Submitting to IBKR…' : 'Simulating orders…');
+  let failure;
+  try {
+    const res = await apiFetch('POST', '/api/orders', { live, symbol, plan_id });
+    if (live) {
+      renderOrders({ orders: res.results, blocked: 'Checking IBKR.' });
+      $('order-panel').scrollIntoView({block: 'nearest'});
+    } else {
+      setStatus('portfolio-status', 'Simulated ' + res.results.length + ' order(s). No live orders sent.');
+    }
+  } catch (e) {
+    failure = e.message;
+  } finally {
+    if (live) {
+      clearPortfolio();
+      await loadPortfolio();
+    }
+    if (failure) setStatus('portfolio-status', failure, true);
+    controls.forEach(button => button.disabled = false);
+    submitting = false;
   }
 }
 </script>
