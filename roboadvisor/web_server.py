@@ -1,7 +1,10 @@
 import asyncio
 import csv
+import math
 import os
+import re
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Optional
 import uvicorn
 from uvicorn.config import LOGGING_CONFIG
@@ -10,7 +13,7 @@ from uvicorn.config import LOGGING_CONFIG
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
 from roboadvisor.client_api import (
@@ -64,7 +67,7 @@ class ConvertILSRequest(BaseModel):
 
 class AllocationRow(BaseModel):
     stock: str
-    allocation: float
+    allocation: float = Field(ge=0, le=1)
 
 
 class LoginRequest(BaseModel):
@@ -188,48 +191,102 @@ def api_convert_ils(req: ConvertILSRequest, account: Account = Depends(require_a
 
 # ── Allocation routes ─────────────────────────────────────────────────────────
 
-@app.get("/api/allocation")
-def api_get_allocation(_: None = Depends(require_auth)):
-    if not ALLOCATION_PATH.exists():
+def account_allocation_path(account: Account, *, use_default: bool = True) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", account.account_id):
+        raise HTTPException(status_code=400, detail="Invalid account ID")
+    path = ALLOCATION_PATH.parent / "allocations" / f"{account.account_id}.csv"
+    if use_default and not path.exists():
+        return ALLOCATION_PATH
+    return path
+
+
+def read_allocation(path: Path) -> list[AllocationRow]:
+    if not path.exists():
         return []
-    with open(ALLOCATION_PATH) as f:
-        dr = csv.DictReader(f)
-        return [{"stock": row["stock"], "allocation": float(row["allocation"])} for row in dr]
+    with path.open(newline="") as file:
+        return [AllocationRow(**row) for row in csv.DictReader(file)]
+
+
+@app.get("/api/allocation")
+def api_get_allocation(account: Account = Depends(require_account)):
+    return read_allocation(account_allocation_path(account))
 
 
 @app.put("/api/allocation")
-def api_put_allocation(rows: list[AllocationRow], _: None = Depends(require_auth)):
+def api_put_allocation(rows: list[AllocationRow], account: Account = Depends(require_account)):
+    symbols = [row.stock.strip().upper() for row in rows]
+    if not all(symbols) or len(set(symbols)) != len(symbols):
+        raise HTTPException(status_code=400, detail="Enter a unique stock ticker for each allocation row")
     total = sum(r.allocation for r in rows)
-    if abs(total - 1.0) > 0.001:
+    if not math.isclose(total, 1.0, abs_tol=0.001):
         raise HTTPException(
             status_code=400,
             detail=f"Allocations must sum to 1.0, got {total:.4f}",
         )
-    ALLOCATION_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(ALLOCATION_PATH, "w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["stock", "allocation"])
-        for row in rows:
-            writer.writerow([row.stock, row.allocation])
+    path = account_allocation_path(account, use_default=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", dir=path.parent, newline="", delete=False) as file:
+        temporary_path = Path(file.name)
+        try:
+            writer = csv.writer(file)
+            writer.writerow(["stock", "allocation"])
+            writer.writerows((symbol, row.allocation) for symbol, row in zip(symbols, rows))
+            file.close()
+            temporary_path.replace(path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    state["investments"] = None
     return {"ok": True}
 
 
 # ── Portfolio route ───────────────────────────────────────────────────────────
 
+def other_stock_positions(holdings: list[dict], portfolio: Portfolio) -> list[dict]:
+    target_conids = {str(position.stock.conid) for position in portfolio.positions}
+    usd_rates = {"USD": 1.0}
+    positions_by_conid = {}
+    for holding in holdings:
+        conid = str(holding["conid"])
+        if conid in target_conids or holding["position"] == 0:
+            continue
+        currency = holding["currency"]
+        if currency not in usd_rates:
+            rate = portfolio.session.get("/iserver/exchangerate", params={"source": currency, "target": "USD"})["rate"]
+            if not math.isfinite(rate) or rate <= 0:
+                raise HTTPException(status_code=502, detail=f"No USD exchange rate for {currency}")
+            usd_rates[currency] = rate
+        row = positions_by_conid.setdefault(conid, {
+            "symbol": holding.get("ticker") or holding["contractDesc"],
+            "price": holding["mktPrice"] * usd_rates[currency],
+            "num_shares": 0,
+            "current_value": 0,
+            "planned_value": 0,
+            "ideal_pct": 0,
+            "shares_desired": 0,
+            "shares_to_purchase": 0,
+            "value_to_purchase": 0,
+        })
+        value = holding["mktValue"] * usd_rates[currency]
+        row["num_shares"] += holding["position"]
+        row["current_value"] += value
+        row["planned_value"] += value
+    return list(positions_by_conid.values())
+
+
 @app.get("/api/portfolio")
-def api_portfolio(account: Account = Depends(require_account)):
+def api_portfolio(account: Account = Depends(require_account), include_other_stocks: bool = False):
     account.update_cash_balances()
 
     portfolio = Portfolio(account_id=account.account_id, session=account.session)
-    investments = PlanReader.update_portfolio(str(ALLOCATION_PATH), portfolio)
-    strategy = InvestmentPlanStrategy(
-        account_id=account.account_id, investments=investments
-    ).run(portfolio=portfolio, cash_available=account.usd_cash)
-
-    state["investments"] = strategy
-
-    total_invested = portfolio.total_value()
-    grand_total = total_invested + account.usd_cash
+    path = account_allocation_path(account)
+    has_allocation = any(row.allocation > 0 for row in read_allocation(path))
+    holdings = list(portfolio.stock_holdings(account.account_id)) if has_allocation or include_other_stocks else []
+    strategy = None
+    if has_allocation:
+        investments = PlanReader.update_portfolio(str(path), portfolio, holdings)
+        strategy = InvestmentPlanStrategy(
+            account_id=account.account_id, investments=investments
+        ).run(portfolio=portfolio, cash_available=account.usd_cash)
 
     positions = []
     for pos in portfolio.positions:
@@ -242,18 +299,27 @@ def api_portfolio(account: Account = Depends(require_account)):
             "price": pos.stock.price,
             "num_shares": pos.num_shares,
             "current_value": current_value,
-            "current_pct": current_value / grand_total if grand_total > 0 else 0,
             "ideal_pct": pos.allocation,
             "shares_desired": pos.shares_desired,
             "shares_to_purchase": pos.shares_to_purchase,
             "value_to_purchase": pos.value_to_purchase,
             "planned_value": planned_value,
-            "planned_pct": planned_value / grand_total if grand_total > 0 else 0,
         })
+
+    target_total = sum(row["current_value"] for row in positions) + account.usd_cash
+    if include_other_stocks:
+        positions.extend(other_stock_positions(holdings, portfolio))
+    total_invested = sum(row["current_value"] for row in positions)
+    grand_total = total_invested + account.usd_cash
+    for row in positions:
+        row["current_pct"] = row["current_value"] / grand_total if grand_total > 0 else 0
+        row["planned_pct"] = row["planned_value"] / grand_total if grand_total > 0 else 0
+    state["investments"] = strategy
 
     return {
         "total_invested": total_invested,
         "total_with_cash": grand_total,
+        "target_total": target_total,
         "usd_cash": account.usd_cash,
         "positions": positions,
     }

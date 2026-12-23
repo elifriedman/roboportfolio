@@ -163,33 +163,41 @@ class Portfolio:
         self.account_id = account_id
         self.positions: list[Position] = []
 
-    def update_current_positions(self) -> list[Position]: 
-        self.positions = self.update_positions_for_account(self.account_id, only_current=True)
+    def update_current_positions(self, holdings: list[dict] | None = None) -> list[Position]:
+        if holdings is None:
+            holdings = list(self.stock_holdings(self.account_id))
+        shares_by_conid = {}
+        for holding in holdings:
+            conid = str(holding["conid"])
+            shares_by_conid[conid] = shares_by_conid.get(conid, 0) + holding["position"]
+        for position in self.positions:
+            position.num_shares = shares_by_conid.get(str(position.stock.conid), 0)
         return self.positions
 
     def update_all_positions(self) -> list[Position]:
         self.positions = self.update_positions_for_account(self.account_id)
         return self.positions
 
-    def update_positions_for_account(self, account_id: str, only_current: bool = False) -> list[Position]:
-        finished = False
+    def stock_holdings(self, account_id: str):
         page = 0
-        positions = []
-        current_symbols = [position.stock.symbol for position in self.positions]
-        while not finished:
+        while True:
             result = self.session.get(f"/portfolio/{account_id}/positions/{page}")
+            if not result:
+                return
+            yield from (row for row in result if row["assetClass"] == "STK")
             page += 1
-            finished = len(result) == 0
-            for row in result:
-                symbol = row.get("ticker", row["contractDesc"])
-                if row["assetClass"] != "STK":
-                    continue
-                if symbol not in current_symbols:
-                    continue
-                stock = Stock(symbol=symbol, conid=row["conid"], currency=row["currency"])
-                position = self.get_position(stock=stock, add_if_needed=not only_current)
-                position.num_shares = row["position"]
-                positions.append(position)
+
+    def update_positions_for_account(self, account_id: str, only_current: bool = False) -> list[Position]:
+        positions = []
+        current_symbols = {position.stock.symbol for position in self.positions}
+        for row in self.stock_holdings(account_id):
+            symbol = row.get("ticker") or row["contractDesc"]
+            if symbol not in current_symbols:
+                continue
+            stock = Stock(symbol=symbol, conid=row["conid"], currency=row["currency"])
+            position = self.get_position(stock=stock, add_if_needed=not only_current)
+            position.num_shares = row["position"]
+            positions.append(position)
         return positions
 
     def add_position(self, position: Position):
@@ -407,7 +415,7 @@ class Investment:
 
 class PlanReader:
     @classmethod
-    def update_portfolio(cls, path: str, portfolio: Portfolio) -> list[Position]:
+    def update_portfolio(cls, path: str, portfolio: Portfolio, holdings: list[dict] | None = None) -> list[Position]:
         rows = cls._load_file(path)
         investments = []
         for row in rows:
@@ -415,9 +423,9 @@ class PlanReader:
             position.allocation = float(row["allocation"])
             investments.append(position)
 
-        portfolio.update_current_positions()
+        portfolio.update_current_positions(holdings)
         total_fraction = sum([investment.allocation for investment in investments])
-        if total_fraction != 1.0:
+        if not math.isclose(total_fraction, 1.0, abs_tol=0.001):
             raise ValueError(f"Allocation values don't sum to 1: {total_fraction=}\n{investments}")
         return investments
 
