@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
+from roboadvisor.client_api import Position, Stock
 
 with patch.dict(os.environ, SESSION_SECRET="test"):
     from roboadvisor import web_server as web
@@ -72,3 +73,31 @@ class OrdersTest(unittest.TestCase):
         with self.assertRaises(HTTPException):
             web.api_orders(self.request, self.account)
         self.assertEqual(self.account.session.post.call_count, 1)
+
+    def test_custom_budget_limits_plan_and_allows_submission(self):
+        self.account.usd_cash = 200
+        self.account.usd_tradable_cash = 100
+        stock = Stock("X", conid=1, exchange="NYSE")
+        stock.price = 40
+        position = Position(stock, num_shares=0, allocation=1)
+
+        def load_positions(path, portfolio, holdings):
+            portfolio.add_position(position)
+            return [position]
+
+        allocation = [web.AllocationRow(stock="X", allocation=1)]
+        with (patch.object(web, "read_allocation", return_value=allocation),
+              patch.object(web.Portfolio, "stock_holdings", return_value=[]),
+              patch.object(web.PlanReader, "update_portfolio", side_effect=load_positions),
+              patch.object(Stock, "update_prices")):
+            with self.assertRaises(HTTPException):
+                web.api_portfolio(self.account, buy_budget=101)
+            plan = web.api_portfolio(self.account, buy_budget=90)
+
+        self.assertEqual(plan["positions"][0]["shares_to_purchase"], 2)
+        self.assertEqual(plan["total_cost"], 80)
+        self.assertEqual(plan["cash_after_purchase"], 120)
+
+        self.account.session.post.return_value = [{"order_id": "12", "order_status": "Submitted"}]
+        order = web.OrderRequest(live=True, plan_id=plan["plan_id"])
+        self.assertEqual(web.api_orders(order, self.account)["results"][0]["status"], "Submitted")

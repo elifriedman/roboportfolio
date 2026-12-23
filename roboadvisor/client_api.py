@@ -461,18 +461,20 @@ class InvestmentPlanStrategy:
         total_offset = sum(
             [i.value_to_purchase for i in self.investments if i.value_to_purchase > 0]
         )
+        if total_offset <= 0:
+            return self
         money_left = 0.0
         for investment in self.investments:
+            if investment.value_to_purchase <= 0:
+                continue
             if investment.stock.price is None:
                 raise ValueError(f"Could not get price for stock {investment.stock.symbol}")
             fraction_of_allocation = investment.value_to_purchase / total_offset
             value_to_purchase = cash_available * fraction_of_allocation
             shares_to_purchase = value_to_purchase / investment.stock.price
-            func = math.floor if shares_to_purchase > 0 else math.ceil
-            integer_num_shares = int(func(shares_to_purchase))
+            integer_num_shares = math.floor(shares_to_purchase)
             investment.shares_to_purchase = integer_num_shares
             leftover_money = (shares_to_purchase - integer_num_shares) * investment.stock.price
-            leftover_money = max(leftover_money, 0)
             money_left += leftover_money
         self.calculate_leftover_shares_to_purchase(money_left=money_left)
         return self
@@ -517,7 +519,7 @@ class InvestmentPlanStrategy:
             investment = self.investments[idx]
             if investment.stock.price is None:
                 raise ValueError(f"Could not get value of {investment.stock.symbol}")
-            if investment.stock.price <= money_left:
+            if investment.shares_desired > 0 and investment.stock.price <= money_left:
                 investment.shares_to_purchase += 1
                 money_left -= investment.stock.price
         return self.investments

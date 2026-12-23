@@ -79,6 +79,7 @@
     .convert-row input { flex: 1; }
 
     .account-picker { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+    .header-actions { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
     .account-picker label { margin: 0; color: inherit; }
     select {
       min-width: 0; padding: 0.4rem 0.6rem; border: 1px solid #d0d5dd;
@@ -111,6 +112,8 @@
     .chart-box { flex: 1; min-width: 220px; text-align: center; }
     .chart-box h3 { font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.05em; color: #888; margin-bottom: 0.5rem; }
     .chart-box canvas { display: block; margin-inline: auto; }
+    .chart-inactive canvas, .chart-inactive .chart-legend { opacity: 0.35; }
+    .chart-note { margin-top: 0.6rem; font-size: 0.85rem; color: #596579; }
     .chart-legend {
       width: 200px; max-height: 7rem; margin: 0.5rem auto 0; padding: 2px;
       overflow-y: auto; list-style: none;
@@ -133,7 +136,7 @@
     tr:hover td { background: #f8f9fb; }
     .num { text-align: right; }
 
-    #order-panel { margin-bottom: 1.25rem; }
+    #order-panel { margin-top: 1.25rem; padding-top: 1.25rem; border-top: 1px solid #eee; }
     #order-panel h3 { font-size: 1rem; }
     #order-note { font-size: .88rem; margin: .5rem 0; color: #596579; }
     #order-note.waiting, .waiting td:nth-child(2) { color: #925000; font-weight: 600; }
@@ -148,6 +151,12 @@
     .portfolio-header { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 1rem; }
     .portfolio-header h2, .portfolio-header label { margin: 0; }
     .portfolio-options { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+    .budget-form { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; }
+    .budget-form label { margin: 0; }
+    .budget-form input { max-width: 9rem; }
+    .trade-estimate { display: flex; gap: 0.75rem 1.5rem; flex-wrap: wrap; margin-top: 1rem; font-size: 0.88rem; }
+    .trade-estimate dd { margin-top: 0.25rem; font-weight: 600; }
+    .trade-note { margin-top: 0.5rem; color: #596579; font-size: 0.8rem; }
     .spacer { flex: 1; }
 
     /* ── Spinner ────────────────────────────────────────── */
@@ -166,9 +175,12 @@
 
 <header>
   <span>Roboportfolio</span>
-  <div class="account-picker" id="account-picker" hidden>
-    <label for="account-select">Account</label>
-    <select id="account-select"></select>
+  <div class="header-actions">
+    <div class="account-picker" id="account-picker" hidden>
+      <label for="account-select">Account</label>
+      <select id="account-select"></select>
+    </div>
+    <button id="btn-logout" class="btn-ghost btn-sm" type="button" hidden>Log Out</button>
   </div>
 </header>
 
@@ -254,25 +266,21 @@
         <div class="portfolio-options">
           <label for="other-stocks-mode">Other stocks</label>
           <select id="other-stocks-mode">
-            <option value="grouped" selected>Group as Other</option>
+            <option value="grouped">Group as Other</option>
             <option value="individual">Show individually</option>
-            <option value="hidden">Hide</option>
+            <option value="hidden" selected>Hide</option>
           </select>
           <button id="btn-refresh" class="btn-ghost btn-sm">↻ Refresh</button>
         </div>
       </div>
 
-      <section id="order-panel" hidden>
-        <h3>Order activity</h3>
-        <p id="order-note" role="status"></p>
-        <div class="table-wrap">
-          <table id="order-table">
-            <thead><tr><th>Order</th><th>Status</th><th>Filled / Total</th><th>Remaining</th><th>Avg. fill</th><th>IBKR ID</th><th>Details</th></tr></thead>
-            <tbody id="order-rows"></tbody>
-          </table>
-        </div>
-      </section>
       <div id="portfolio-summary" style="font-size:0.88rem;color:#666;margin-bottom:1rem;"></div>
+      <form id="budget-form" class="budget-form">
+        <label for="buy-budget">Buy budget (USD)</label>
+        <input id="buy-budget" type="number" min="0" step="0.01" placeholder="All available" aria-describedby="budget-available">
+        <button id="btn-apply-budget" class="btn-ghost btn-sm" type="submit">Apply</button>
+        <span id="budget-available" class="trade-note"></span>
+      </form>
 
       <div class="charts-row" id="charts-row" hidden>
         <div class="chart-box">
@@ -289,6 +297,7 @@
           <h3>After Purchase</h3>
           <canvas id="chart-planned" width="200" height="200" role="img" aria-label="After purchase allocation pie chart"></canvas>
           <ul class="chart-legend" aria-label="After purchase allocation stocks"></ul>
+          <p id="planned-chart-note" class="chart-note" hidden>No purchases in this plan</p>
         </div>
       </div>
 
@@ -303,6 +312,7 @@
               <th class="num">Ideal %</th>
               <th class="num">Shares to Buy</th>
               <th class="num">Cost</th>
+              <th class="num">USD Cash Left</th>
               <th></th>
             </tr>
           </thead>
@@ -310,6 +320,13 @@
         </table>
       </div>
 
+      <div id="trade-estimate" hidden aria-live="polite">
+        <dl class="trade-estimate">
+          <div><dt>Estimated total cost</dt><dd id="trade-cost"></dd></div>
+          <div><dt>Estimated USD cash left</dt><dd id="trade-cash-left"></dd></div>
+        </dl>
+        <p class="trade-note">Totals use quoted prices and exclude commissions. Market fills may differ.</p>
+      </div>
       <div class="trade-bar">
         <label class="checkbox-label">
           <input type="checkbox" id="chk-simulate"> Simulate (dry run)
@@ -318,6 +335,16 @@
         <button id="btn-buy-all" class="btn-primary" hidden>Buy All</button>
       </div>
       <div id="portfolio-status" class="status"></div>
+      <section id="order-panel" hidden>
+        <h3>Order activity</h3>
+        <p id="order-note" role="status"></p>
+        <div class="table-wrap">
+          <table id="order-table">
+            <thead><tr><th>Order</th><th>Status</th><th>Filled / Total</th><th>Remaining</th><th>Avg. fill</th><th>IBKR ID</th><th>Details</th></tr></thead>
+            <tbody id="order-rows"></tbody>
+          </table>
+        </div>
+      </section>
     </div>
 
   </div><!-- /dashboard -->
@@ -461,16 +488,30 @@ const fmtN = n => n == null ? '—' : n.toLocaleString('en-US', {minimumFraction
 const fmtP = n => n == null ? '—' : (n * 100).toFixed(1) + '%';
 const accountSelect = $('account-select');
 const otherStocksSelect = $('other-stocks-mode');
+const budgetInput = $('buy-budget');
+const logoutButton = $('btn-logout');
 const accountPaths = new Set(['/api/allocation', '/api/cash', '/api/portfolio', '/api/convert-ils', '/api/orders']);
 let activeAccountId = '';
 let accountRequests = 0;
 let switchingAccount = false;
 let otherStocksMode = otherStocksSelect.value;
 let portfolioData = null;
+let buyBudget = null;
+let portfolioLoading = false;
+let loggingOut = false;
+let watchingOrders = false;
+let submitting = false;
 
 function updateAccountPicker() {
-  accountSelect.disabled = switchingAccount || accountRequests > 0 || accountSelect.options.length <= 1;
-  otherStocksSelect.disabled = switchingAccount || accountRequests > 0;
+  const busy = switchingAccount || accountRequests > 0 || portfolioLoading || submitting || loggingOut;
+  accountSelect.disabled = busy || accountSelect.options.length <= 1;
+  otherStocksSelect.disabled = busy;
+  logoutButton.disabled = busy;
+  $('btn-apply-budget').disabled = busy;
+  const budgetChanged = (budgetInput.value === '' ? null : budgetInput.valueAsNumber) !== buyBudget;
+  document.querySelectorAll('.btn-buy-one, #btn-buy-all').forEach(button => {
+    button.disabled = busy || budgetChanged || !budgetInput.validity.valid;
+  });
 }
 
 function setStatus(id, msg, isError = false) {
@@ -503,6 +544,7 @@ async function apiFetch(method, path, body) {
 
 // ── Step 1: Login ──────────────────────────────────────────────────────────
 async function showAuthenticatedView(status) {
+  logoutButton.hidden = false;
   const accounts = await apiFetch('GET', '/api/accounts');
   const ids = accounts.map(account => String(account.id || account.accountId || account));
   accountSelect.replaceChildren(new Option('Select account', '', true, true));
@@ -536,6 +578,11 @@ async function showAuthenticatedView(status) {
 }
 
 (async function checkAuthOnLoad() {
+  const logoutNotice = sessionStorage.getItem('logoutNotice');
+  if (logoutNotice) {
+    sessionStorage.removeItem('logoutNotice');
+    setStatus('login-status', logoutNotice, true);
+  }
   try {
     const status = await apiFetch('GET', '/api/auth-status');
     if (status.authenticated) {
@@ -547,6 +594,27 @@ async function showAuthenticatedView(status) {
     setStatus('login-status', e.message, true);
   }
 })();
+
+logoutButton.addEventListener('click', async () => {
+  loggingOut = true;
+  updateAccountPicker();
+  $('dashboard').inert = true;
+  $('step-accounts').inert = true;
+  setStatus('account-switch-status', 'Logging out…');
+  try {
+    const result = await apiFetch('POST', '/api/logout');
+    if (!result.ibkr_logged_out) {
+      sessionStorage.setItem('logoutNotice', 'Logged out of Roboportfolio. IBKR did not confirm logout.');
+    }
+    window.location.reload();
+  } catch (e) {
+    loggingOut = false;
+    $('dashboard').inert = false;
+    $('step-accounts').inert = false;
+    updateAccountPicker();
+    setStatus('account-switch-status', 'Could not log out. ' + e.message, true);
+  }
+});
 
 // ── Step 1: Login ──────────────────────────────────────────────────────────
 $('btn-login').addEventListener('click', doLogin);
@@ -620,6 +688,10 @@ async function showAccountDashboard(accountId) {
   $('cash-ils').textContent = '—';
   $('convert-amount').value = '';
   $('convert-amount').placeholder = 'amount in ILS';
+  buyBudget = null;
+  budgetInput.value = '';
+  budgetInput.removeAttribute('max');
+  $('budget-available').textContent = '';
   clearPortfolio();
   $('alloc-panel').hidden = true;
   setStatus('alloc-status', '');
@@ -638,7 +710,7 @@ async function showAccountDashboard(accountId) {
 async function loadCash() {
   try {
     const data = await apiFetch('GET', '/api/cash');
-    $('cash-usd').textContent = fmt(data.usd);
+    showAvailableCash(Math.max(0, Math.min(data.usd, data.usd_tradable ?? data.usd)));
     $('cash-ils').textContent = data.ils.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}) + ' ₪';
     $('convert-amount').value = data.ils > 0 ? data.ils.toFixed(2) : '';
     $('convert-amount').placeholder = data.ils > 0 ? `${data.ils.toFixed(2)} ILS` : 'amount in ILS';
@@ -657,6 +729,7 @@ $('btn-convert').addEventListener('click', async () => {
     await apiFetch('POST', '/api/convert-ils', body);
     setStatus('cash-status', 'Conversion order submitted.');
     await loadCash();
+    await loadPortfolio();
   } catch (e) {
     setStatus('cash-status', e.message, true);
   } finally {
@@ -738,6 +811,21 @@ $('btn-save-alloc').addEventListener('click', async () => {
 
 // ── Portfolio ──────────────────────────────────────────────────────────────
 $('btn-refresh').addEventListener('click', loadPortfolio);
+budgetInput.addEventListener('input', updateAccountPicker);
+$('budget-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!budgetInput.reportValidity() || $('btn-apply-budget').disabled) return;
+  buyBudget = budgetInput.value === '' ? null : budgetInput.valueAsNumber;
+  await loadPortfolio();
+});
+
+function showAvailableCash(available) {
+  $('cash-usd').textContent = fmt(available);
+  $('budget-available').textContent = `Available: ${fmt(available)}`;
+  budgetInput.max = String(available);
+  updateAccountPicker();
+}
+
 otherStocksSelect.addEventListener('change', async () => {
   const previousMode = otherStocksMode;
   otherStocksMode = otherStocksSelect.value;
@@ -754,20 +842,26 @@ function clearPortfolio() {
   $('portfolio-summary').textContent = '';
   $('charts-row').hidden = true;
   $('portfolio-table').hidden = true;
+  $('trade-estimate').hidden = true;
   $('btn-buy-all').hidden = true;
 }
 
 async function loadPortfolio() {
+  if (portfolioLoading || loggingOut) return false;
   const btn = $('btn-refresh');
-  const includeOthers = otherStocksMode !== 'hidden';
+  const params = new URLSearchParams();
+  if (otherStocksMode !== 'hidden') params.set('include_other_stocks', 'true');
+  if (buyBudget !== null) params.set('buy_budget', buyBudget);
+  portfolioLoading = true;
+  updateAccountPicker();
   btn.disabled = true;
   btn.textContent = '↻ Loading…';
   setStatus('portfolio-status', 'Fetching portfolio data…');
   try {
-    const path = includeOthers ? '/api/portfolio?include_other_stocks=true' : '/api/portfolio';
+    const path = params.size ? '/api/portfolio?' + params : '/api/portfolio';
     const data = await apiFetch('GET', path);
     renderOrders(data.activity);
-    $('cash-usd').textContent = fmt(data.usd_cash);
+    showAvailableCash(data.available_cash);
     renderPortfolio(data);
     portfolioData = data;
     setStatus('portfolio-status', '');
@@ -778,8 +872,10 @@ async function loadPortfolio() {
     await refreshOrders();
     return false;
   } finally {
+    portfolioLoading = false;
     btn.disabled = false;
     btn.textContent = '↻ Refresh';
+    updateAccountPicker();
   }
 }
 
@@ -806,12 +902,21 @@ function renderPortfolio(data) {
 
   $('portfolio-summary').textContent =
     `Invested: ${fmt(total_invested)}  ·  USD ledger: ${fmt(usd_cash)}  ·  Total: ${fmt(total_with_cash)}  ·  Buy budget: ${fmt(data.budget)}`;
+  const hasBuys = positions.some(p => p.shares_to_purchase > 0);
+  $('trade-estimate').hidden = false;
+  $('trade-cost').textContent = fmt(data.total_cost);
+  $('trade-cash-left').textContent = fmt(data.cash_after_purchase);
 
   // Charts
   const hasTargets = positions.some(position => position.ideal_pct > 0);
   $('charts-row').hidden = positions.length === 0;
   $('chart-ideal').parentElement.hidden = !hasTargets;
   $('chart-planned').parentElement.hidden = !hasTargets;
+  const plannedChart = $('chart-planned').parentElement;
+  plannedChart.classList.toggle('chart-inactive', !hasBuys);
+  $('chart-planned').inert = !hasBuys;
+  plannedChart.querySelector('.chart-legend').inert = !hasBuys;
+  $('planned-chart-note').hidden = hasBuys;
   if (positions.length) buildChart('chart-current', positions, 'current_pct', p => p.current_value);
   if (hasTargets) {
     buildChart('chart-ideal', positions, 'ideal_pct', p => p.ideal_pct * target_total);
@@ -821,9 +926,9 @@ function renderPortfolio(data) {
   // Table
   const tbody = $('portfolio-tbody');
   tbody.innerHTML = '';
-  const hasBuys = positions.some(p => p.shares_to_purchase > 0);
   positions.forEach(p => {
     const tr = document.createElement('tr');
+    const cost = p.shares_to_purchase > 0 ? p.shares_to_purchase * p.price : null;
     tr.innerHTML = `
       <td><strong></strong></td>
       <td class="num">${fmt(p.price)}</td>
@@ -831,7 +936,8 @@ function renderPortfolio(data) {
       <td class="num">${fmtP(p.current_pct)}</td>
       <td class="num">${fmtP(p.ideal_pct)}</td>
       <td class="num">${p.shares_to_purchase > 0 ? p.shares_to_purchase : '—'}</td>
-      <td class="num">${p.shares_to_purchase > 0 ? fmt(p.shares_to_purchase * p.price) : '—'}</td>
+      <td class="num">${fmt(cost)}</td>
+      <td class="num">${fmt(cost === null ? null : usd_cash - cost)}</td>
       <td>${p.shares_to_purchase > 0
         ? '<button class="btn-primary btn-sm btn-buy-one">Buy</button>'
         : ''
@@ -844,14 +950,11 @@ function renderPortfolio(data) {
   });
   $('portfolio-table').hidden = positions.length === 0;
   $('btn-buy-all').hidden = !hasBuys;
-
+  updateAccountPicker();
 }
 
 // ── Orders ─────────────────────────────────────────────────────────────────
 function isSimulated() { return $('chk-simulate').checked; }
-
-let watchingOrders = false;
-let submitting = false;
 
 function renderOrders({ orders, blocked, error }) {
   watchingOrders = Boolean(blocked);
@@ -891,7 +994,7 @@ async function refreshOrders() {
 }
 
 setInterval(async () => {
-  if (!watchingOrders || document.hidden || accountRequests || submitting || switchingAccount) return;
+  if (!watchingOrders || document.hidden || accountRequests || submitting || switchingAccount || portfolioLoading || loggingOut) return;
   const activity = await refreshOrders();
   if (activity && (!activity.blocked || activity.awaiting_cash)) await loadPortfolio();
 }, 10000);
@@ -899,11 +1002,12 @@ setInterval(async () => {
 $('btn-buy-all').addEventListener('click', () => executeBuy());
 
 async function executeBuy(symbol) {
-  if (submitting || !portfolioData) return;
+  if ($('btn-buy-all').disabled || !portfolioData) return;
   submitting = true;
   const live = !isSimulated();
   const plan_id = portfolioData.plan_id;
-  const controls = document.querySelectorAll('.btn-buy-one, #btn-buy-all, #chk-simulate, #btn-refresh');
+  updateAccountPicker();
+  const controls = document.querySelectorAll('#chk-simulate, #btn-refresh');
   controls.forEach(button => button.disabled = true);
   setStatus('portfolio-status', live ? 'Submitting to IBKR…' : 'Simulating orders…');
   let failure;
@@ -925,6 +1029,7 @@ async function executeBuy(symbol) {
     if (failure) setStatus('portfolio-status', failure, true);
     controls.forEach(button => button.disabled = false);
     submitting = false;
+    updateAccountPicker();
   }
 }
 </script>

@@ -8,13 +8,13 @@ import re
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Optional
+from typing import Annotated, Optional
 import uvicorn
 from requests import RequestException as GatewayConnectionError
 from uvicorn.config import LOGGING_CONFIG
 
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from playwright.sync_api import Error as LoginBrowserError
@@ -60,6 +60,7 @@ state: dict = {
     "account": None,
     "investments": None,
     "keepalive": None,
+    "session_id": uuid4().hex,
 }
 
 
@@ -91,19 +92,19 @@ class OrderRequest(BaseModel):
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def require_auth(request: Request) -> None:
-    if not request.session.get("authenticated"):
-        raise HTTPException(status_code=401, detail="Not authenticated")
-
-
 async def lock_account():
     async with _account_lock:
         yield
 
 
+def require_auth(request: Request, _locked: None = Depends(lock_account)) -> None:
+    if request.session.get("session_id") != state["session_id"]:
+        request.session.clear()
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+
 def require_account(
     _: None = Depends(require_auth),
-    _locked: None = Depends(lock_account),
     expected_account_id: str | None = Header(default=None, alias="X-Account-Id"),
 ) -> Account:
     account = state["account"]
@@ -128,10 +129,12 @@ def brokerage_authenticated() -> bool:
     return status["authenticated"] and status.get("connected") is True
 
 
-@app.get("/api/auth-status")
+@app.get("/api/auth-status", dependencies=[Depends(lock_account)])
 def api_auth_status(request: Request):
     """Check the gateway before accepting a saved browser session."""
-    authenticated = bool(request.session.get("authenticated"))
+    authenticated = request.session.get("session_id") == state["session_id"]
+    if not authenticated:
+        request.session.clear()
     if authenticated and not brokerage_authenticated():
         request.session.clear()
         return {
@@ -184,8 +187,49 @@ def api_login(req: LoginRequest, request: Request):
 
     state["account"] = None
     state["investments"] = None
-    request.session.update(authenticated=True, account_selected=False)
+    state["session_id"] = uuid4().hex
+    request.session.update(session_id=state["session_id"], account_selected=False)
     return {"ok": True, "already_logged_in": False, "account_selected": False}
+
+
+@app.post("/api/logout", dependencies=[Depends(lock_account)])
+async def api_logout(request: Request):
+    session_id = request.session.get("session_id")
+    request.session.clear()
+    if session_id != state["session_id"]:
+        return {"ibkr_logged_out": True}
+
+    state["session_id"] = uuid4().hex
+    state["account"] = state["investments"] = None
+    keepalive = state["keepalive"]
+    if keepalive is not None:
+        keepalive.cancel()
+        state["keepalive"] = None
+    state.pop("plan_id", None)
+    state.pop("plan_cash", None)
+    try:
+        result = await asyncio.to_thread(_session.post, "/logout", timeout=10)
+        logged_out = isinstance(result, dict) and result.get("status") is True
+    except RequestException as exc:
+        logged_out = exc.args[0].get("error_code") == 401
+    except GatewayConnectionError:
+        logged_out = False
+    return {"ibkr_logged_out": logged_out}
+
+
+async def keep_connection_alive(account: Account, session_id: str):
+    while True:
+        await asyncio.sleep(30)
+        async with _account_lock:
+            if session_id != state["session_id"]:
+                return
+            try:
+                await asyncio.to_thread(account.session.post, "/tickle", timeout=10)
+            except RequestException as exc:
+                if exc.args[0].get("error_code") == 401:
+                    return
+            except GatewayConnectionError:
+                pass
 
 
 @app.get("/api/accounts")
@@ -202,16 +246,16 @@ def api_accounts(request: Request, _: None = Depends(require_auth)):
         raise HTTPException(status_code=503, detail="IBKR gateway is unavailable") from exc
 
 
-@app.post("/api/accounts/select", dependencies=[Depends(require_auth), Depends(lock_account)])
-def api_select_account(req: SelectAccountRequest, request: Request):
+@app.post("/api/accounts/select", dependencies=[Depends(require_auth)])
+async def api_select_account(req: SelectAccountRequest, request: Request):
     """Select an account and initialise the Account object."""
     account = Account(account_id=req.account_id, session=_session)
-    account.update_cash_balances()
-    account.set_account()
+    await asyncio.to_thread(account.update_cash_balances)
+    await asyncio.to_thread(account.set_account)
     keepalive = state["keepalive"]
-    if keepalive is None or not keepalive.is_alive():
-        account.keep_connection_alive()
-        state["keepalive"] = account.alive_thread
+    if keepalive is not None:
+        keepalive.cancel()
+    state["keepalive"] = asyncio.create_task(keep_connection_alive(account, state["session_id"]))
     state["account"] = account
     state["investments"] = None
     request.session["account_selected"] = True
@@ -327,15 +371,24 @@ def other_stock_positions(holdings: list[dict], portfolio: Portfolio) -> list[di
 
 def purchase_budget(account):
     tradable = account.usd_tradable_cash
-    return account.usd_cash if tradable is None else min(account.usd_cash, tradable)
+    return max(0, account.usd_cash if tradable is None else min(account.usd_cash, tradable))
 
 
 @app.get("/api/portfolio")
-def api_portfolio(account: Account = Depends(require_account), include_other_stocks: bool = False):
+def api_portfolio(
+    account: Account = Depends(require_account),
+    include_other_stocks: bool = False,
+    buy_budget: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
+):
     account.update_cash_balances()
 
+    available_cash = purchase_budget(account)
+    if buy_budget is not None and buy_budget > available_cash:
+        raise HTTPException(400, f"Buy budget cannot exceed available USD cash of ${available_cash:,.2f}.")
     activity = _activity[account.account_id].refresh(account)
-    budget = 0 if activity["blocked"] else purchase_budget(account)
+    budget = available_cash if buy_budget is None else buy_budget
+    if activity["blocked"]:
+        budget = 0
     portfolio = Portfolio(account_id=account.account_id, session=account.session)
     path = account_allocation_path(account)
     has_allocation = any(row.allocation > 0 for row in read_allocation(path))
@@ -375,10 +428,16 @@ def api_portfolio(account: Account = Depends(require_account), include_other_sto
         row["planned_pct"] = row["planned_value"] / grand_total if grand_total > 0 else 0
     state["investments"] = strategy if not activity["blocked"] else None
     state["plan_id"] = uuid4().hex
-    state["plan_cash"] = budget
+    state["plan_cash"] = available_cash
+
+    total_cost = math.fsum(row["shares_to_purchase"] * row["price"] for row in positions
+                           if row["shares_to_purchase"] > 0)
 
     return {
-        "budget": max(0, budget),
+        "budget": budget,
+        "available_cash": available_cash,
+        "total_cost": total_cost,
+        "cash_after_purchase": account.usd_cash - total_cost,
         "activity": activity,
         "plan_id": state["plan_id"],
         "total_invested": total_invested,

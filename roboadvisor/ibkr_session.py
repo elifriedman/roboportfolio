@@ -45,12 +45,16 @@ class IBKRSession:
     def get(self, endpoint: str, params: dict | None = None, raise_on_error: bool = True) -> dict:
         return self.make_request("get", endpoint=endpoint, params=params, raise_on_error=raise_on_error)
 
-    def post(self, endpoint: str, json_payload: dict | None = None, raise_on_error: bool = True) -> dict:
+    def post(
+        self, endpoint: str, json_payload: dict | None = None,
+        raise_on_error: bool = True, *, timeout: float | None = None,
+    ) -> dict:
         return self.make_request(
             "post",
             endpoint=endpoint,
             json_payload=json_payload,
             raise_on_error=raise_on_error,
+            timeout=timeout,
         )
 
     def delete(
@@ -75,6 +79,7 @@ class IBKRSession:
         params: dict = None,
         json_payload: dict = None,
         raise_on_error: bool = True,
+        timeout: float | None = None,
     ) -> dict:
         """Handles all the requests in the library.
 
@@ -117,7 +122,7 @@ class IBKRSession:
         self.logger.info(msg=f"Params: {params}")
         self.logger.info(msg=f"JSON Payload: {json_payload}")
         if method == "post":
-            response = requests.post(url=url, params=params, json=json_payload, verify=False)
+            response = requests.post(url=url, params=params, json=json_payload, verify=False, timeout=timeout)
         elif method == "get":
             response = requests.get(url=url, params=params, json=json_payload, verify=False)
         elif method == "put":
