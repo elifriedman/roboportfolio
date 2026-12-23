@@ -84,6 +84,12 @@
     .alloc-row input[type="number"] { flex: 1; }
     #alloc-sum { font-size: 0.88rem; margin: 0.5rem 0; }
     .alloc-actions { display: flex; gap: 0.6rem; margin-top: 0.8rem; }
+    .panel-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; }
+    .panel-header h2 { margin: 0; }
+    .btn-toggle { background: none; border: none; font-size: 1rem; color: #888; padding: 0.2rem 0.4rem; cursor: pointer; }
+    .btn-toggle:hover { color: #444; }
+    .collapsible { overflow: hidden; transition: max-height 0.2s ease; }
+    .collapsible.collapsed { max-height: 0 !important; }
 
     /* ── Charts ─────────────────────────────────────────── */
     .charts-row { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.5rem; }
@@ -127,25 +133,20 @@
   <!-- ── Step 1: Login ─────────────────────────────────── -->
   <section id="step-login" class="card">
     <h2>Connect</h2>
-
-    <!-- Phase 1: prompt -->
-    <div id="login-prompt">
-      <p style="font-size:0.9rem;color:#666;margin-bottom:1rem;">
-        Log in to your Interactive Brokers account below, then return here.
-        If you're already authenticated, click Connect to proceed immediately.
-      </p>
-      <div style="display:flex;gap:0.6rem;flex-wrap:wrap;">
-        <button id="btn-open-ibkr" class="btn-primary">Open IBKR Login</button>
-        <button id="btn-login" class="btn-ghost">Already logged in? Connect</button>
+    <form id="login-prompt">
+      <div class="field">
+        <label for="app-access-token">App access token</label>
+        <input type="password" id="app-access-token" autocomplete="current-password" required>
       </div>
-    </div>
+      <button id="btn-login" class="btn-primary">Connect to IBKR</button>
+    </form>
 
-    <!-- Phase 2: iframe + polling (hidden until user clicks Open) -->
     <div id="login-iframe-wrap" hidden>
       <p style="font-size:0.85rem;color:#888;margin-bottom:0.75rem;">
-        Log in below, then this page will advance automatically.
+        <a id="ibkr-login-link" target="_blank" rel="noopener noreferrer">Open IBKR in a new tab</a>
+        <button id="btn-open-ibkr-frame" class="btn-ghost btn-sm" type="button">Show embedded sign-in</button>
       </p>
-      <iframe id="ibkr-frame" src="/ibkr/"
+      <iframe id="ibkr-frame" hidden sandbox="allow-forms allow-scripts allow-same-origin allow-popups"
         style="width:100%;height:580px;border:1px solid #d0d5dd;border-radius:6px;"
         title="IBKR Login"></iframe>
       <div style="display:flex;align-items:center;gap:0.75rem;margin-top:0.75rem;">
@@ -195,17 +196,22 @@
       <div id="cash-status" class="status"></div>
     </div>
 
-    <!-- Allocation Editor (shown when allocation is empty) -->
+    <!-- Allocation Editor -->
     <div class="card" id="alloc-panel" hidden>
-      <h2>Target Allocation</h2>
-      <p style="font-size:0.88rem;color:#888;margin-bottom:1rem;">No allocation is configured yet. Define your target portfolio weights below.</p>
-      <div id="alloc-rows"></div>
-      <div id="alloc-sum"></div>
-      <div class="alloc-actions">
-        <button id="btn-add-alloc-row" class="btn-ghost btn-sm">+ Add Stock</button>
-        <button id="btn-save-alloc" class="btn-primary btn-sm">Save Allocation</button>
+      <div class="panel-header">
+        <h2>Target Allocation</h2>
+        <button class="btn-toggle" id="btn-toggle-alloc" title="Minimize">▲</button>
       </div>
-      <div id="alloc-status" class="status"></div>
+      <div class="collapsible" id="alloc-body">
+        <p id="alloc-empty-msg" style="font-size:0.88rem;color:#888;margin-bottom:1rem;">No allocation is configured yet. Define your target portfolio weights below.</p>
+        <div id="alloc-rows"></div>
+        <div id="alloc-sum"></div>
+        <div class="alloc-actions">
+          <button id="btn-add-alloc-row" class="btn-ghost btn-sm">+ Add Stock</button>
+          <button id="btn-save-alloc" class="btn-primary btn-sm">Save Allocation</button>
+        </div>
+        <div id="alloc-status" class="status"></div>
+      </div>
     </div>
 
     <!-- Portfolio -->
@@ -322,62 +328,85 @@ async function apiFetch(method, path, body) {
 }
 
 // ── Step 1: Login ──────────────────────────────────────────────────────────
-let _pollInterval = null;
+async function showAuthenticatedView(status) {
+  if (status.account_selected) {
+    $('step-login').hidden = true;
+    $('dashboard').hidden = false;
+    await loadCash();
+    await checkAllocation();
+  } else {
+    await loadAccounts();
+  }
+}
 
-$('btn-open-ibkr').addEventListener('click', () => {
-  $('login-prompt').hidden = true;
-  $('login-iframe-wrap').hidden = false;
-  setStatus('login-status', '');
-  startAuthPolling();
-});
-
-$('btn-cancel-login').addEventListener('click', () => {
-  stopAuthPolling();
-  $('login-iframe-wrap').hidden = true;
-  $('login-prompt').hidden = false;
-  setStatus('login-status', '');
-});
-
-// "Already logged in?" shortcut — checks immediately without showing iframe
-$('btn-login').addEventListener('click', async () => {
-  const btn = $('btn-login');
-  btn.disabled = true;
-  btn.innerHTML = 'Checking… <span class="spinner"></span>';
-  setStatus('login-status', '');
+(async function checkAuthOnLoad() {
   try {
-    const data = await apiFetch('GET', '/api/auth-status');
-    if (data.authenticated) {
-      stopAuthPolling();
-      await loadAccounts();
-    } else {
-      setStatus('login-status', 'Not authenticated — please log in via the IBKR form.', true);
-    }
+    const status = await apiFetch('GET', '/api/auth-status');
+    if (status.authenticated) await showAuthenticatedView(status);
   } catch (e) {
     setStatus('login-status', e.message, true);
+  }
+})();
+
+let loginAttempt = null;
+
+$('login-prompt').addEventListener('submit', async event => {
+  event.preventDefault();
+  const attempt = {};
+  loginAttempt = attempt;
+  const button = $('btn-login');
+  const input = $('app-access-token');
+  button.disabled = true;
+  setStatus('login-status', '');
+
+  try {
+    const { login_url } = await apiFetch('POST', '/api/login', { token: input.value });
+    input.value = '';
+    await completeLogin(attempt, login_url);
+  } catch (e) {
+    stopLogin();
+    setStatus('login-status', e.message, true);
   } finally {
-    btn.disabled = false;
-    btn.innerHTML = 'Already logged in? Connect';
+    button.disabled = false;
   }
 });
 
-function startAuthPolling() {
-  stopAuthPolling();
-  _pollInterval = setInterval(async () => {
-    try {
-      const data = await apiFetch('GET', '/api/auth-status');
-      if (data.authenticated) {
-        stopAuthPolling();
-        setStatus('login-status', 'Login detected — loading accounts…');
-        await loadAccounts();
-      }
-    } catch (_) { /* ignore transient errors */ }
-  }, 2000);
+$('btn-cancel-login').addEventListener('click', stopLogin);
+$('btn-open-ibkr-frame').addEventListener('click', () => {
+  $('ibkr-frame').src = $('ibkr-login-link').href;
+  $('ibkr-frame').hidden = false;
+});
+
+function stopLogin() {
+  loginAttempt = null;
+  $('ibkr-frame').removeAttribute('src');
+  $('ibkr-frame').hidden = true;
+  $('login-iframe-wrap').hidden = true;
+  $('login-prompt').hidden = false;
+  setStatus('login-status', '');
 }
 
-function stopAuthPolling() {
-  if (_pollInterval !== null) {
-    clearInterval(_pollInterval);
-    _pollInterval = null;
+async function completeLogin(attempt, loginUrl) {
+  try {
+    const status = await apiFetch('POST', '/api/login/complete');
+    if (loginAttempt !== attempt) return;
+    if (status.authenticated) {
+      await showAuthenticatedView(status);
+      stopLogin();
+      return;
+    }
+    if (loginUrl) {
+      $('ibkr-login-link').href = loginUrl;
+      $('login-prompt').hidden = true;
+      $('login-iframe-wrap').hidden = false;
+    }
+    setTimeout(() => {
+      if (loginAttempt === attempt) completeLogin(attempt);
+    }, 2000);
+  } catch (e) {
+    if (loginAttempt !== attempt) return;
+    stopLogin();
+    setStatus('login-status', e.message, true);
   }
 }
 
@@ -455,14 +484,35 @@ $('btn-convert').addEventListener('click', async () => {
 });
 
 // ── Allocation Editor ──────────────────────────────────────────────────────
+function setAllocCollapsed(collapsed) {
+  const body = $('alloc-body');
+  const btn = $('btn-toggle-alloc');
+  if (collapsed) {
+    body.style.maxHeight = body.scrollHeight + 'px';
+    requestAnimationFrame(() => body.classList.add('collapsed'));
+    btn.textContent = '▼';
+    btn.title = 'Expand';
+  } else {
+    body.classList.remove('collapsed');
+    body.style.maxHeight = body.scrollHeight + 'px';
+    btn.textContent = '▲';
+    btn.title = 'Minimize';
+  }
+}
+
+$('btn-toggle-alloc').addEventListener('click', () => {
+  const collapsed = $('alloc-body').classList.contains('collapsed');
+  setAllocCollapsed(!collapsed);
+});
+
 async function checkAllocation() {
   const rows = await apiFetch('GET', '/api/allocation');
   const isEmpty = rows.length === 0 || rows.every(r => r.allocation === 0);
-  if (isEmpty) {
-    renderAllocEditor(rows.length ? rows : [{ stock: '', allocation: 0 }]);
-    $('alloc-panel').hidden = false;
-  } else {
-    $('alloc-panel').hidden = true;
+  $('alloc-panel').hidden = false;
+  $('alloc-empty-msg').hidden = !isEmpty;
+  renderAllocEditor(rows.length ? rows : [{ stock: '', allocation: 0 }]);
+  if (!isEmpty) {
+    setAllocCollapsed(true);
     await loadPortfolio();
   }
 }
@@ -508,7 +558,8 @@ $('btn-save-alloc').addEventListener('click', async () => {
   try {
     await apiFetch('PUT', '/api/allocation', rows);
     setStatus('alloc-status', 'Saved.');
-    $('alloc-panel').hidden = true;
+    $('alloc-empty-msg').hidden = true;
+    setAllocCollapsed(true);
     await loadPortfolio();
   } catch (e) {
     setStatus('alloc-status', e.message, true);

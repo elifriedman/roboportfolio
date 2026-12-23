@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!Dockerfile.ui
+!pyproject.toml
+!uv.lock
+!roboadvisor/
+!roboadvisor/**
+**/__pycache__/

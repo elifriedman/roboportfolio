@@ -1,7 +1,24 @@
 services:
   ibkr:
-    image: tws:latest # latest, stable, 10.21, 10.21.1p etc
+    build: .
     ports:
       - "127.0.0.1:5000:5000" # API access
     ulimits:
       nofile: 10000 # See FAQ
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+    depends_on:
+      - ibkr
+    init: true
+    environment:
+      IBKR_GATEWAY_URL: https://ibkr:5000
+      IBKR_LOGIN_URL: ${IBKR_LOGIN_URL:-https://localhost:5000/}
+      APP_ACCESS_TOKEN: ${APP_ACCESS_TOKEN:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      SESSION_TIMEOUT_HOURS: ${SESSION_TIMEOUT_HOURS:-3}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./config:/app/config

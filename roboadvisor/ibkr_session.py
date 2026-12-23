@@ -1,5 +1,7 @@
-import requests
 import logging
+import os
+
+import requests
 
 logger = logging.getLogger(__name__)
 
@@ -8,10 +10,14 @@ class RequestException(Exception):
     pass
 
 
+def gateway_url() -> str:
+    return os.getenv("IBKR_GATEWAY_URL", "https://localhost:5000").rstrip("/")
+
+
 class IBKRSession:
     """Serves as the Session for the Interactive Brokers API."""
 
-    def __init__(self, url: str = "https://localhost:5000/v1/api") -> None:
+    def __init__(self, url: str | None = None) -> None:
         """Initializes the `InteractiveBrokersSession` client.
 
         ### Overview
@@ -28,7 +34,7 @@ class IBKRSession:
         ----
             >>> ib_session = InteractiveBrokersSession()
         """
-        self.resource_url = url
+        self.resource_url = f"{gateway_url()}/v1/api" if url is None else url
         self.logger = logging.getLogger(f"{logger.name}.session")
         self.logger.setLevel(logging.ERROR)
 
