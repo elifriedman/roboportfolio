@@ -543,8 +543,8 @@ async function showAuthenticatedView(status) {
     } else if (status.reason === 'session_expired') {
       setStatus('login-status', 'Your session expired. Please log in again.');
     }
-  } catch (_) {
-    // Gateway unreachable — show login form normally
+  } catch (e) {
+    setStatus('login-status', e.message, true);
   }
 })();
 

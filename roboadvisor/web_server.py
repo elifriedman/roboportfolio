@@ -5,16 +5,19 @@ import csv
 import math
 import os
 import re
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Optional
 import uvicorn
+from requests import RequestException as GatewayConnectionError
 from uvicorn.config import LOGGING_CONFIG
 
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from playwright.sync_api import Error as LoginBrowserError
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -56,6 +59,7 @@ _account_lock = asyncio.Lock()
 state: dict = {
     "account": None,
     "investments": None,
+    "keepalive": None,
 }
 
 
@@ -112,10 +116,30 @@ def require_account(
 
 # ── Auth & account routes ─────────────────────────────────────────────────────
 
+def brokerage_authenticated() -> bool:
+    try:
+        status = _session.get("/iserver/auth/status", raise_on_error=False) or {}
+    except GatewayConnectionError as exc:
+        raise HTTPException(status_code=503, detail="IBKR gateway is unavailable") from exc
+    if status.get("error_code") == 401:
+        return False
+    if not isinstance(status.get("authenticated"), bool):
+        raise HTTPException(status_code=502, detail="Could not check the IBKR sign-in")
+    return status["authenticated"] and status.get("connected") is True
+
+
 @app.get("/api/auth-status")
 def api_auth_status(request: Request):
-    """Check whether the browser session is authenticated."""
+    """Check the gateway before accepting a saved browser session."""
     authenticated = bool(request.session.get("authenticated"))
+    if authenticated and not brokerage_authenticated():
+        request.session.clear()
+        return {
+            "authenticated": False,
+            "account_selected": False,
+            "account_id": None,
+            "reason": "session_expired",
+        }
     account = state["account"]
     account_selected = authenticated and bool(request.session.get("account_selected")) and account is not None
     return {
@@ -125,11 +149,11 @@ def api_auth_status(request: Request):
     }
 
 
-@app.post("/api/login")
+@app.post("/api/login", dependencies=[Depends(lock_account)])
 def api_login(req: LoginRequest, request: Request):
     """Log in to IBKR via Playwright using the provided credentials."""
-    if request.session.get("authenticated"):
-        status = api_auth_status(request)
+    status = api_auth_status(request)
+    if status["authenticated"]:
         return {
             "ok": True,
             "already_logged_in": True,
@@ -137,25 +161,45 @@ def api_login(req: LoginRequest, request: Request):
             "account_id": status["account_id"],
         }
 
-    success = login_to_ibkr(req.username, req.password)
+    try:
+        success = login_to_ibkr(req.username, req.password)
+    except LoginBrowserError as exc:
+        raise HTTPException(status_code=502, detail="Could not complete sign-in on the IBKR login page") from exc
     if not success:
         raise HTTPException(status_code=401, detail="Login failed — check credentials or approve the 2FA prompt")
-    request.session["authenticated"] = True
-    request.session["account_selected"] = False
-    try:
-        _session.post(
-            "/iserver/auth/ssodh/init",
-            json_payload={"publish": True, "compete": True},
-        )
-    except RequestException:
-        pass
+    if not brokerage_authenticated():
+        try:
+            _session.post(
+                "/iserver/auth/ssodh/init",
+                json_payload={"publish": True, "compete": True},
+            )
+        except (RequestException, GatewayConnectionError) as exc:
+            raise HTTPException(status_code=502, detail="IBKR could not start the brokerage session") from exc
+        for _ in range(5):
+            time.sleep(1)
+            if brokerage_authenticated():
+                break
+        else:
+            raise HTTPException(status_code=502, detail="IBKR did not confirm the brokerage session. Please try again.")
+
+    state["account"] = None
+    state["investments"] = None
+    request.session.update(authenticated=True, account_selected=False)
     return {"ok": True, "already_logged_in": False, "account_selected": False}
 
 
 @app.get("/api/accounts")
-def api_accounts(_: None = Depends(require_auth)):
+def api_accounts(request: Request, _: None = Depends(require_auth)):
     """Return list of available IBKR accounts."""
-    return _session.get("/portfolio/accounts")
+    try:
+        return _session.get("/portfolio/accounts")
+    except RequestException as exc:
+        if exc.args[0].get("error_code") == 401:
+            request.session.clear()
+            raise HTTPException(status_code=401, detail="Your IBKR session expired. Please log in again.") from None
+        raise HTTPException(status_code=502, detail="Could not load accounts from IBKR") from None
+    except GatewayConnectionError as exc:
+        raise HTTPException(status_code=503, detail="IBKR gateway is unavailable") from exc
 
 
 @app.post("/api/accounts/select", dependencies=[Depends(require_auth), Depends(lock_account)])
@@ -164,8 +208,10 @@ def api_select_account(req: SelectAccountRequest, request: Request):
     account = Account(account_id=req.account_id, session=_session)
     account.update_cash_balances()
     account.set_account()
-    if state["account"] is None:
+    keepalive = state["keepalive"]
+    if keepalive is None or not keepalive.is_alive():
         account.keep_connection_alive()
+        state["keepalive"] = account.alive_thread
     state["account"] = account
     state["investments"] = None
     request.session["account_selected"] = True

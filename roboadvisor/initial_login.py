@@ -11,7 +11,6 @@ def login_to_ibkr(username: str, password: str, url: str | None = None):
         page.get_by_label("Username").fill(username)
         page.get_by_label("Password", exact=True).fill(password)
         page.get_by_role("button", name="Login").locator("visible=true").click()
-        expect(page.get_by_text("Open the IBKR notification on your phone")).to_be_visible()
         try:
             expect(page.locator("body")).to_have_text("Client login succeeds", timeout=36000)
             return True
