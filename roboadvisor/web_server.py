@@ -257,6 +257,7 @@ def other_stock_positions(holdings: list[dict], portfolio: Portfolio) -> list[di
             usd_rates[currency] = rate
         row = positions_by_conid.setdefault(conid, {
             "symbol": holding.get("ticker") or holding["contractDesc"],
+            "is_other": True,
             "price": holding["mktPrice"] * usd_rates[currency],
             "num_shares": 0,
             "current_value": 0,

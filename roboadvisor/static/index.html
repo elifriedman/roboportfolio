@@ -80,7 +80,7 @@
 
     .account-picker { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
     .account-picker label { margin: 0; color: inherit; }
-    .account-picker select {
+    select {
       min-width: 0; padding: 0.4rem 0.6rem; border: 1px solid #d0d5dd;
       border-radius: 6px; background: #fff; color: #1a1a2e; font-family: inherit; font-size: 0.9rem;
     }
@@ -110,7 +110,19 @@
     .charts-row { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.5rem; }
     .chart-box { flex: 1; min-width: 220px; text-align: center; }
     .chart-box h3 { font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.05em; color: #888; margin-bottom: 0.5rem; }
-    .chart-box canvas { max-height: 220px; }
+    .chart-box canvas { display: block; margin-inline: auto; }
+    .chart-legend {
+      width: 200px; max-height: 7rem; margin: 0.5rem auto 0; padding: 2px;
+      overflow-y: auto; list-style: none;
+    }
+    .chart-legend:empty { display: none; }
+    .chart-legend button {
+      display: flex; gap: 0.5rem; align-items: center; width: 100%; padding: 0.3rem 0.4rem;
+      background: none; color: #333; font-size: 0.8rem; text-align: left; overflow-wrap: anywhere;
+    }
+    .chart-legend button:hover { background: #f0f2f5; }
+    .chart-legend button[aria-pressed="false"] { text-decoration: line-through; }
+    .chart-swatch { flex: 0 0 0.65rem; height: 0.65rem; border-radius: 2px; }
 
     /* ── Portfolio table ────────────────────────────────── */
     .table-wrap { overflow-x: auto; }
@@ -127,6 +139,7 @@
     .checkbox-label input { cursor: pointer; }
     .portfolio-header { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 1rem; }
     .portfolio-header h2, .portfolio-header label { margin: 0; }
+    .portfolio-options { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
     .spacer { flex: 1; }
 
     /* ── Spinner ────────────────────────────────────────── */
@@ -230,10 +243,15 @@
     <div class="card" id="portfolio-panel">
       <div class="portfolio-header">
         <h2>Portfolio</h2>
-        <label class="checkbox-label">
-          <input type="checkbox" id="chk-other-stocks"> Show other stocks
-        </label>
-        <button id="btn-refresh" class="btn-ghost btn-sm">↻ Refresh</button>
+        <div class="portfolio-options">
+          <label for="other-stocks-mode">Other stocks</label>
+          <select id="other-stocks-mode">
+            <option value="grouped" selected>Group as Other</option>
+            <option value="individual">Show individually</option>
+            <option value="hidden">Hide</option>
+          </select>
+          <button id="btn-refresh" class="btn-ghost btn-sm">↻ Refresh</button>
+        </div>
       </div>
 
       <div id="portfolio-summary" style="font-size:0.88rem;color:#666;margin-bottom:1rem;"></div>
@@ -241,15 +259,18 @@
       <div class="charts-row" id="charts-row" hidden>
         <div class="chart-box">
           <h3>Current</h3>
-          <canvas id="chart-current"></canvas>
+          <canvas id="chart-current" width="200" height="200" role="img" aria-label="Current allocation pie chart"></canvas>
+          <ul class="chart-legend" aria-label="Current allocation stocks"></ul>
         </div>
         <div class="chart-box">
           <h3>Ideal</h3>
-          <canvas id="chart-ideal"></canvas>
+          <canvas id="chart-ideal" width="200" height="200" role="img" aria-label="Ideal allocation pie chart"></canvas>
+          <ul class="chart-legend" aria-label="Ideal allocation stocks"></ul>
         </div>
         <div class="chart-box">
           <h3>After Purchase</h3>
-          <canvas id="chart-planned"></canvas>
+          <canvas id="chart-planned" width="200" height="200" role="img" aria-label="After purchase allocation pie chart"></canvas>
+          <ul class="chart-legend" aria-label="After purchase allocation stocks"></ul>
         </div>
       </div>
 
@@ -359,6 +380,32 @@ const wedgeLabels = {
   }
 };
 
+function renderChartLegend(chart) {
+  const list = chart.canvas.parentElement.querySelector('.chart-legend');
+  const dataset = chart.data.datasets[0];
+  list.replaceChildren();
+  chart.data.labels.forEach((label, index) => {
+    if (dataset.data[index] === 0) return;
+    const item = document.createElement('li');
+    const button = document.createElement('button');
+    const swatch = document.createElement('span');
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(chart.getDataVisibility(index)));
+    button.title = `${label}: ${fmtP(dataset.data[index])} · ${dataset.dollarLabels[index]}`;
+    swatch.className = 'chart-swatch';
+    swatch.style.backgroundColor = dataset.backgroundColor[index];
+    swatch.setAttribute('aria-hidden', 'true');
+    button.append(swatch, label);
+    button.addEventListener('click', () => {
+      chart.toggleDataVisibility(index);
+      button.setAttribute('aria-pressed', String(chart.getDataVisibility(index)));
+      chart.update();
+    });
+    item.append(button);
+    list.append(item);
+  });
+}
+
 function buildChart(id, positions, percentageKey, dollarValue) {
   if (charts[id]) charts[id].destroy();
   const ctx = document.getElementById(id).getContext('2d');
@@ -375,11 +422,9 @@ function buildChart(id, positions, percentageKey, dollarValue) {
       }]
     },
     options: {
+      responsive: false,
       plugins: {
-        legend: { position: 'bottom', labels: {
-          font: { size: 11 }, boxWidth: 12, padding: 8,
-          filter: (item, data) => data.datasets[0].data[item.index] !== 0,
-        } },
+        legend: { display: false },
         tooltip: {
           callbacks: {
             label: ctx => ` ${ctx.label}: ${fmtP(ctx.parsed)} · ${ctx.dataset.dollarLabels[ctx.dataIndex]}`
@@ -388,6 +433,7 @@ function buildChart(id, positions, percentageKey, dollarValue) {
       }
     }
   });
+  renderChartLegend(charts[id]);
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -396,13 +442,17 @@ const fmt  = n => n == null ? '—' : '$' + n.toLocaleString('en-US', {minimumFr
 const fmtN = n => n == null ? '—' : n.toLocaleString('en-US', {minimumFractionDigits: 0, maximumFractionDigits: 4});
 const fmtP = n => n == null ? '—' : (n * 100).toFixed(1) + '%';
 const accountSelect = $('account-select');
+const otherStocksSelect = $('other-stocks-mode');
 const accountPaths = new Set(['/api/allocation', '/api/cash', '/api/portfolio', '/api/convert-ils', '/api/orders']);
 let activeAccountId = '';
 let accountRequests = 0;
 let switchingAccount = false;
+let otherStocksMode = otherStocksSelect.value;
+let portfolioData = null;
 
 function updateAccountPicker() {
   accountSelect.disabled = switchingAccount || accountRequests > 0 || accountSelect.options.length <= 1;
+  otherStocksSelect.disabled = switchingAccount || accountRequests > 0;
 }
 
 function setStatus(id, msg, isError = false) {
@@ -612,7 +662,7 @@ async function checkAllocation() {
   $('alloc-empty-msg').hidden = !isEmpty;
   renderAllocEditor(rows.length ? rows : [{ stock: '', allocation: 0 }]);
   setAllocCollapsed(!isEmpty);
-  if (!isEmpty || $('chk-other-stocks').checked) await loadPortfolio();
+  if (!isEmpty || otherStocksMode !== 'hidden') await loadPortfolio();
 }
 
 function renderAllocEditor(rows) {
@@ -668,12 +718,19 @@ $('btn-save-alloc').addEventListener('click', async () => {
 
 // ── Portfolio ──────────────────────────────────────────────────────────────
 $('btn-refresh').addEventListener('click', loadPortfolio);
-$('chk-other-stocks').addEventListener('change', async event => {
-  const checkbox = event.currentTarget;
-  if (!await loadPortfolio()) checkbox.checked = !checkbox.checked;
+otherStocksSelect.addEventListener('change', async () => {
+  const previousMode = otherStocksMode;
+  otherStocksMode = otherStocksSelect.value;
+  if (portfolioData && previousMode !== 'hidden' && otherStocksMode !== 'hidden') {
+    renderPortfolio(portfolioData);
+  } else if (!await loadPortfolio()) {
+    otherStocksMode = previousMode;
+    otherStocksSelect.value = previousMode;
+  }
 });
 
 function clearPortfolio() {
+  portfolioData = null;
   $('portfolio-summary').textContent = '';
   $('charts-row').hidden = true;
   $('portfolio-table').hidden = true;
@@ -682,16 +739,15 @@ function clearPortfolio() {
 
 async function loadPortfolio() {
   const btn = $('btn-refresh');
-  const otherStocks = $('chk-other-stocks');
-  const includeOthers = otherStocks.checked;
+  const includeOthers = otherStocksMode !== 'hidden';
   btn.disabled = true;
-  otherStocks.disabled = true;
   btn.textContent = '↻ Loading…';
   setStatus('portfolio-status', 'Fetching portfolio data…');
   try {
     const path = includeOthers ? '/api/portfolio?include_other_stocks=true' : '/api/portfolio';
     const data = await apiFetch('GET', path);
     renderPortfolio(data);
+    portfolioData = data;
     setStatus('portfolio-status', '');
     return true;
   } catch (e) {
@@ -699,13 +755,30 @@ async function loadPortfolio() {
     return false;
   } finally {
     btn.disabled = false;
-    otherStocks.disabled = false;
     btn.textContent = '↻ Refresh';
   }
 }
 
+function groupOtherStocks(positions, total) {
+  const otherStocks = positions.filter(position => position.is_other);
+  if (!otherStocks.length) return positions;
+
+  const currentValue = otherStocks.reduce((sum, position) => sum + position.current_value, 0);
+  const plannedValue = otherStocks.reduce((sum, position) => sum + position.planned_value, 0);
+  return [...positions.filter(position => !position.is_other), {
+    symbol: 'Other',
+    current_value: currentValue,
+    current_pct: total > 0 ? currentValue / total : 0,
+    planned_value: plannedValue,
+    planned_pct: total > 0 ? plannedValue / total : 0,
+    ideal_pct: 0,
+    shares_to_purchase: 0,
+  }];
+}
+
 function renderPortfolio(data) {
-  const { positions, total_invested, total_with_cash, target_total, usd_cash } = data;
+  const { total_invested, total_with_cash, target_total, usd_cash } = data;
+  const positions = otherStocksMode === 'grouped' ? groupOtherStocks(data.positions, total_with_cash) : data.positions;
 
   $('portfolio-summary').textContent =
     `Invested: ${fmt(total_invested)}  ·  Cash: ${fmt(usd_cash)}  ·  Total: ${fmt(total_with_cash)}`;
