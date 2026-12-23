@@ -16,6 +16,11 @@
     }
 
     header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.75rem;
       background: #1a1a2e;
       color: #e8e8f0;
       padding: 1rem 2rem;
@@ -73,10 +78,13 @@
     .convert-row { display: flex; gap: 0.6rem; align-items: flex-end; flex: 2; min-width: 240px; }
     .convert-row input { flex: 1; }
 
-    /* ── Account list ───────────────────────────────────── */
-    .account-list { list-style: none; }
-    .account-list li { margin-bottom: 0.5rem; }
-    .account-list label { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; font-size: 1rem; font-weight: 400; }
+    .account-picker { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+    .account-picker label { margin: 0; color: inherit; }
+    .account-picker select {
+      min-width: 0; padding: 0.4rem 0.6rem; border: 1px solid #d0d5dd;
+      border-radius: 6px; background: #fff; color: #1a1a2e; font-family: inherit; font-size: 0.9rem;
+    }
+    #account-status:empty { display: none; }
 
     /* ── Allocation editor ──────────────────────────────── */
     .alloc-row { display: flex; gap: 0.6rem; align-items: center; margin-bottom: 0.5rem; }
@@ -84,12 +92,16 @@
     .alloc-row input[type="number"] { flex: 1; }
     #alloc-sum { font-size: 0.88rem; margin: 0.5rem 0; }
     .alloc-actions { display: flex; gap: 0.6rem; margin-top: 0.8rem; }
-    .panel-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; }
-    .panel-header h2 { margin: 0; }
-    .btn-toggle { background: none; border: none; font-size: 1rem; color: #888; padding: 0.2rem 0.4rem; cursor: pointer; }
-    .btn-toggle:hover { color: #444; }
-    .collapsible { overflow: hidden; transition: max-height 0.2s ease; }
-    .collapsible.collapsed { max-height: 0 !important; }
+    #alloc-panel { padding: 0; }
+    #alloc-panel h2 { margin: 0; }
+    #alloc-body { padding: 0 1.5rem 1.5rem; }
+    .btn-toggle {
+      display: flex; align-items: center; justify-content: space-between;
+      width: 100%; padding: 1.5rem; background: none; color: inherit;
+      border-radius: 10px; font: inherit; text-transform: inherit; letter-spacing: inherit;
+    }
+    .btn-toggle:hover { background: #f8f9fb; }
+    .btn-toggle:focus-visible { outline-offset: -3px; }
 
     /* ── Charts ─────────────────────────────────────────── */
     .charts-row { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.5rem; }
@@ -126,7 +138,13 @@
 </head>
 <body>
 
-<header>Roboportfolio</header>
+<header>
+  <span>Roboportfolio</span>
+  <div class="account-picker" id="account-picker" hidden>
+    <label for="account-select">Account</label>
+    <select id="account-select"></select>
+  </div>
+</header>
 
 <main>
 
@@ -149,15 +167,7 @@
     <div id="login-status" class="status"></div>
   </section>
 
-  <!-- ── Step 2: Account Select ────────────────────────── -->
-  <section id="step-accounts" class="card" hidden>
-    <h2>Select Account</h2>
-    <ul id="account-list" class="account-list"></ul>
-    <div style="margin-top:1rem;">
-      <button id="btn-select-account" class="btn-primary" disabled>Continue</button>
-    </div>
-    <div id="account-status" class="status"></div>
-  </section>
+  <div id="account-status" class="status" role="status"></div>
 
   <!-- ── Dashboard ─────────────────────────────────────── -->
   <div id="dashboard" hidden>
@@ -187,11 +197,10 @@
 
     <!-- Allocation Editor -->
     <div class="card" id="alloc-panel" hidden>
-      <div class="panel-header">
-        <h2>Target Allocation</h2>
-        <button class="btn-toggle" id="btn-toggle-alloc" title="Minimize">▲</button>
-      </div>
-      <div class="collapsible" id="alloc-body">
+      <h2><button type="button" class="btn-toggle" id="btn-toggle-alloc" aria-expanded="true" aria-controls="alloc-body">
+        Target Allocation <span id="alloc-chevron" aria-hidden="true">▲</span>
+      </button></h2>
+      <div id="alloc-body">
         <p id="alloc-empty-msg" style="font-size:0.88rem;color:#888;margin-bottom:1rem;">No allocation is configured yet. Define your target portfolio weights below.</p>
         <div id="alloc-rows"></div>
         <div id="alloc-sum"></div>
@@ -300,6 +309,16 @@ const $ = id => document.getElementById(id);
 const fmt  = n => n == null ? '—' : '$' + n.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const fmtN = n => n == null ? '—' : n.toLocaleString('en-US', {minimumFractionDigits: 0, maximumFractionDigits: 4});
 const fmtP = n => n == null ? '—' : (n * 100).toFixed(1) + '%';
+const accountSelect = $('account-select');
+const accountPaths = new Set(['/api/cash', '/api/portfolio', '/api/convert-ils', '/api/orders']);
+let activeAccountId = '';
+let accountRequests = 0;
+let switchingAccount = false;
+let hasAllocation = false;
+
+function updateAccountPicker() {
+  accountSelect.disabled = switchingAccount || accountRequests > 0 || accountSelect.options.length <= 1;
+}
 
 function setStatus(id, msg, isError = false) {
   const el = $(id);
@@ -310,26 +329,49 @@ function setStatus(id, msg, isError = false) {
 async function apiFetch(method, path, body) {
   const opts = { method, headers: { 'Content-Type': 'application/json' } };
   if (body !== undefined) opts.body = JSON.stringify(body);
-  const res = await fetch(path, opts);
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
-  return json;
+  const dashboardRequest = activeAccountId && (accountPaths.has(path) || path === '/api/allocation');
+  if (accountPaths.has(path)) opts.headers['X-Account-Id'] = activeAccountId;
+  if (dashboardRequest) {
+    accountRequests++;
+    updateAccountPicker();
+  }
+  try {
+    const res = await fetch(path, opts);
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
+    return json;
+  } finally {
+    if (dashboardRequest) {
+      accountRequests--;
+      updateAccountPicker();
+    }
+  }
 }
 
-// ── Page load: skip login if already authenticated ─────────────────────────
+// ── Step 1: Login ──────────────────────────────────────────────────────────
+async function showAuthenticatedView(status) {
+  const accounts = await apiFetch('GET', '/api/accounts');
+  const ids = accounts.map(account => String(account.id || account.accountId || account));
+  accountSelect.replaceChildren(new Option('Select account', '', true, true));
+  accountSelect.options[0].disabled = true;
+  for (const id of ids) accountSelect.add(new Option(id, id));
+  $('step-login').hidden = true;
+  $('account-picker').hidden = false;
+  updateAccountPicker();
+  if (status.account_selected && ids.includes(status.account_id)) {
+    await showAccountDashboard(status.account_id);
+  } else if (ids.length === 1) {
+    await selectAccount(ids[0]);
+  } else if (ids.length === 0) {
+    setStatus('account-status', 'No IBKR accounts are available.', true);
+  }
+}
+
 (async function checkAuthOnLoad() {
   try {
     const status = await apiFetch('GET', '/api/auth-status');
     if (status.authenticated) {
-      if (status.account_selected) {
-        $('step-login').hidden = true;
-        $('dashboard').hidden = false;
-        await loadCash();
-        await checkAllocation();
-      } else {
-        $('step-login').hidden = true;
-        await loadAccounts();
-      }
+      await showAuthenticatedView(status);
     } else if (status.reason === 'session_expired') {
       setStatus('login-status', 'Your session expired. Please log in again.');
     }
@@ -356,19 +398,12 @@ async function doLogin() {
   try {
     const data = await apiFetch('POST', '/api/login', { username, password });
     $('login-password').value = '';
-    if (data.already_logged_in && data.account_selected) {
-      $('step-login').hidden = true;
-      $('dashboard').hidden = false;
-      await loadCash();
-      await checkAllocation();
-      return;
-    }
     if (data.already_logged_in) {
       setStatus('login-status', 'Already authenticated.');
     } else {
       setStatus('login-status', 'Login successful.');
     }
-    await loadAccounts();
+    await showAuthenticatedView(data);
   } catch (e) {
     setStatus('login-status', e.message, true);
     btn.disabled = false;
@@ -376,47 +411,51 @@ async function doLogin() {
   }
 }
 
-async function loadAccounts() {
-  const accounts = await apiFetch('GET', '/api/accounts');
-  if (accounts.length === 1) {
-    // Auto-select single account
-    await selectAccount(accounts[0].id || accounts[0].accountId || accounts[0]);
-    return;
-  }
-  // Show account picker
-  $('step-login').hidden = true;
-  const list = $('account-list');
-  list.innerHTML = '';
-  accounts.forEach((acct, i) => {
-    const id = acct.id || acct.accountId || acct;
-    const li = document.createElement('li');
-    li.innerHTML = `<label><input type="radio" name="acct" value="${id}" ${i === 0 ? 'checked' : ''}> ${id}</label>`;
-    list.appendChild(li);
-  });
-  $('btn-select-account').disabled = false;
-  $('step-accounts').hidden = false;
-}
-
-$('btn-select-account').addEventListener('click', async () => {
-  const chosen = document.querySelector('input[name="acct"]:checked');
-  if (!chosen) return;
-  $('btn-select-account').disabled = true;
-  setStatus('account-status', 'Selecting account…');
-  try {
-    await selectAccount(chosen.value);
-  } catch (e) {
-    setStatus('account-status', e.message, true);
-    $('btn-select-account').disabled = false;
-  }
-});
+accountSelect.addEventListener('change', () => selectAccount(accountSelect.value));
 
 async function selectAccount(accountId) {
-  await apiFetch('POST', '/api/accounts/select', { account_id: accountId });
-  $('step-login').hidden = true;
-  $('step-accounts').hidden = true;
+  switchingAccount = true;
+  updateAccountPicker();
+  $('dashboard').inert = true;
+  setStatus('account-status', 'Selecting account…');
+  try {
+    await apiFetch('POST', '/api/accounts/select', { account_id: accountId });
+    setStatus('account-status', '');
+    await showAccountDashboard(accountId);
+  } catch (e) {
+    accountSelect.value = activeAccountId;
+    setStatus('account-status', e.message, true);
+  } finally {
+    $('dashboard').inert = false;
+    switchingAccount = false;
+    updateAccountPicker();
+  }
+}
+
+async function showAccountDashboard(accountId) {
+  activeAccountId = accountId;
+  accountSelect.value = accountId;
   $('dashboard').hidden = false;
+  $('cash-usd').textContent = '—';
+  $('cash-ils').textContent = '—';
+  $('convert-amount').value = '';
+  $('convert-amount').placeholder = 'amount in ILS';
+  $('portfolio-summary').textContent = '';
+  $('charts-row').hidden = true;
+  $('portfolio-table').hidden = true;
+  $('btn-buy-all').hidden = true;
+  setStatus('cash-status', '');
+  setStatus('portfolio-status', '');
   await loadCash();
-  await checkAllocation();
+  if ($('alloc-panel').hidden) {
+    try {
+      await checkAllocation();
+    } catch (e) {
+      setStatus('account-status', 'Could not load target allocation: ' + e.message, true);
+    }
+  } else if (hasAllocation) {
+    await loadPortfolio();
+  }
 }
 
 // ── Cash Panel ─────────────────────────────────────────────────────────────
@@ -451,29 +490,19 @@ $('btn-convert').addEventListener('click', async () => {
 
 // ── Allocation Editor ──────────────────────────────────────────────────────
 function setAllocCollapsed(collapsed) {
-  const body = $('alloc-body');
-  const btn = $('btn-toggle-alloc');
-  if (collapsed) {
-    body.style.maxHeight = body.scrollHeight + 'px';
-    requestAnimationFrame(() => body.classList.add('collapsed'));
-    btn.textContent = '▼';
-    btn.title = 'Expand';
-  } else {
-    body.classList.remove('collapsed');
-    body.style.maxHeight = body.scrollHeight + 'px';
-    btn.textContent = '▲';
-    btn.title = 'Minimize';
-  }
+  $('alloc-body').hidden = collapsed;
+  $('btn-toggle-alloc').setAttribute('aria-expanded', String(!collapsed));
+  $('alloc-chevron').textContent = collapsed ? '▼' : '▲';
 }
 
 $('btn-toggle-alloc').addEventListener('click', () => {
-  const collapsed = $('alloc-body').classList.contains('collapsed');
-  setAllocCollapsed(!collapsed);
+  setAllocCollapsed(!$('alloc-body').hidden);
 });
 
 async function checkAllocation() {
   const rows = await apiFetch('GET', '/api/allocation');
   const isEmpty = rows.length === 0 || rows.every(r => r.allocation === 0);
+  hasAllocation = !isEmpty;
   $('alloc-panel').hidden = false;
   $('alloc-empty-msg').hidden = !isEmpty;
   renderAllocEditor(rows.length ? rows : [{ stock: '', allocation: 0 }]);
@@ -523,6 +552,7 @@ $('btn-save-alloc').addEventListener('click', async () => {
   setStatus('alloc-status', 'Saving…');
   try {
     await apiFetch('PUT', '/api/allocation', rows);
+    hasAllocation = true;
     setStatus('alloc-status', 'Saved.');
     $('alloc-empty-msg').hidden = true;
     setAllocCollapsed(true);

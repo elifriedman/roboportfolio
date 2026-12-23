@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import os
 from pathlib import Path
@@ -6,7 +7,7 @@ import uvicorn
 from uvicorn.config import LOGGING_CONFIG
 
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -44,6 +45,7 @@ app.add_middleware(
 
 # Single-user global state
 _session = IBKRSession()
+_account_lock = asyncio.Lock()
 state: dict = {
     "account": None,
     "investments": None,
@@ -82,10 +84,21 @@ def require_auth(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
 
-def require_account() -> Account:
+async def lock_account():
+    async with _account_lock:
+        yield
+
+
+def require_account(
+    _: None = Depends(require_auth),
+    _locked: None = Depends(lock_account),
+    expected_account_id: str | None = Header(default=None, alias="X-Account-Id"),
+) -> Account:
     account = state["account"]
     if account is None:
         raise HTTPException(status_code=401, detail="No account selected")
+    if expected_account_id is not None and expected_account_id != account.account_id:
+        raise HTTPException(status_code=409, detail="The active account changed. Refresh the page to continue.")
     return account
 
 
@@ -95,18 +108,25 @@ def require_account() -> Account:
 def api_auth_status(request: Request):
     """Check whether the browser session is authenticated."""
     authenticated = bool(request.session.get("authenticated"))
-    account_selected = bool(request.session.get("account_selected")) and state["account"] is not None
-    return {"authenticated": authenticated, "account_selected": account_selected}
+    account = state["account"]
+    account_selected = authenticated and bool(request.session.get("account_selected")) and account is not None
+    return {
+        "authenticated": authenticated,
+        "account_selected": account_selected,
+        "account_id": account.account_id if account_selected else None,
+    }
 
 
 @app.post("/api/login")
 def api_login(req: LoginRequest, request: Request):
     """Log in to IBKR via Playwright using the provided credentials."""
     if request.session.get("authenticated"):
+        status = api_auth_status(request)
         return {
             "ok": True,
             "already_logged_in": True,
-            "account_selected": api_auth_status(request)["account_selected"],
+            "account_selected": status["account_selected"],
+            "account_id": status["account_id"],
         }
 
     success = login_to_ibkr(req.username, req.password)
@@ -130,14 +150,16 @@ def api_accounts(_: None = Depends(require_auth)):
     return _session.get("/portfolio/accounts")
 
 
-@app.post("/api/accounts/select")
-def api_select_account(req: SelectAccountRequest, request: Request, _: None = Depends(require_auth)):
+@app.post("/api/accounts/select", dependencies=[Depends(require_auth), Depends(lock_account)])
+def api_select_account(req: SelectAccountRequest, request: Request):
     """Select an account and initialise the Account object."""
     account = Account(account_id=req.account_id, session=_session)
-    account.set_account()
     account.update_cash_balances()
-    account.keep_connection_alive()
+    account.set_account()
+    if state["account"] is None:
+        account.keep_connection_alive()
     state["account"] = account
+    state["investments"] = None
     request.session["account_selected"] = True
     return {"ok": True}
 
@@ -145,8 +167,7 @@ def api_select_account(req: SelectAccountRequest, request: Request, _: None = De
 # ── Cash routes ───────────────────────────────────────────────────────────────
 
 @app.get("/api/cash")
-def api_cash(_: None = Depends(require_auth)):
-    account = require_account()
+def api_cash(account: Account = Depends(require_account)):
     account.update_cash_balances()
     return {
         "ils": account.ils_cash,
@@ -156,8 +177,7 @@ def api_cash(_: None = Depends(require_auth)):
 
 
 @app.post("/api/convert-ils")
-def api_convert_ils(req: ConvertILSRequest, _: None = Depends(require_auth)):
-    account = require_account()
+def api_convert_ils(req: ConvertILSRequest, account: Account = Depends(require_account)):
     account.update_cash_balances()
     if req.amount is None:
         account.convert_all_ils_to_usd()
@@ -197,8 +217,7 @@ def api_put_allocation(rows: list[AllocationRow], _: None = Depends(require_auth
 # ── Portfolio route ───────────────────────────────────────────────────────────
 
 @app.get("/api/portfolio")
-def api_portfolio(_: None = Depends(require_auth)):
-    account = require_account()
+def api_portfolio(account: Account = Depends(require_account)):
     account.update_cash_balances()
 
     portfolio = Portfolio(account_id=account.account_id, session=account.session)
@@ -243,8 +262,7 @@ def api_portfolio(_: None = Depends(require_auth)):
 # ── Orders route ──────────────────────────────────────────────────────────────
 
 @app.post("/api/orders")
-def api_orders(req: OrderRequest, _: None = Depends(require_auth)):
-    account = require_account()
+def api_orders(req: OrderRequest, account: Account = Depends(require_account)):
     strategy = state["investments"]
     if strategy is None:
         raise HTTPException(
