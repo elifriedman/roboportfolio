@@ -1,13 +1,15 @@
 from playwright.sync_api import sync_playwright, expect
 
+from .ibkr_session import gateway_url
 
-def login_to_ibkr(username: str, password: str, url: str = "https://localhost:5000"):
+
+def login_to_ibkr(username: str, password: str, url: str | None = None):
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True).new_context(ignore_https_errors=True)
         page = browser.new_page()
-        page.goto(url)
+        page.goto(gateway_url() if url is None else url)
         page.get_by_label("Username").fill(username)
-        page.get_by_label("Password").fill(password)
+        page.get_by_label("Password", exact=True).fill(password)
         page.get_by_role("button", name="Login").locator("visible=true").click()
         expect(page.get_by_text("Open the IBKR notification on your phone")).to_be_visible()
         try:
